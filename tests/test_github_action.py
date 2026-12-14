@@ -896,8 +896,8 @@ def {name}(seed):
         hotspots = HotspotEvidenceInputTests._hotspot_document(self)
         argv = self._recorded_argv(hotspots=hotspots, duplication=document)
         self.assertLess(argv.index("--hotspots"), argv.index("--duplication"))
-        self.assertEqual(argv[argv.index("--hotspots") + 1], str(hotspots))
-        self.assertEqual(argv[argv.index("--duplication") + 1], str(document))
+        self.assertEqual(argv[argv.index("--hotspots") + 1], str(hotspots.resolve()))
+        self.assertEqual(argv[argv.index("--duplication") + 1], str(document.resolve()))
 
     def test_admitted_evidence_reaches_the_gate_and_the_sarif(self):
         """The whole point: workflow -> check -> SARIF, with evidence admitted."""

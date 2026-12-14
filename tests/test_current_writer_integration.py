@@ -314,7 +314,7 @@ class Tier1PythonHermeticTests(HermeticHarness):
         root = self._isolated_root("hermetic")
         run = self.build_run("Python", "hermetic", root=root)
         self.assertTrue(
-            run.is_relative_to(root),
+            run.resolve(strict=True).is_relative_to(root.resolve(strict=True)),
             f"run directory {run} escaped the temporary root {root}",
         )
         for expected in ("output", "cache", "worktrees", "source"):

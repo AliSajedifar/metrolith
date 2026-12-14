@@ -114,7 +114,7 @@ class CheckOutputTests(RunFixture):
         self.assertEqual(self.call(self.args(root,output=parent/'new.json'))[0],2)
 
     def test_concurrent_creation_at_publication_survives(self):
-        root=self.scratch()
+        root=self.scratch().resolve(strict=True)
         target=root/'race.json'
         real_link=os.link
         def race(source,destination,*args,**kwargs):

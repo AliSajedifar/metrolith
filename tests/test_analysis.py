@@ -1,11 +1,12 @@
 import subprocess
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from urllib.error import URLError
 from unittest.mock import patch
 
-from modules.coverage import compute_coverage
+from modules.coverage import compute_coverage, find_test_files
 from modules.db_analysis import detect_db_schema
 from modules.deployability import assess_deployability
 from modules.endpoints import extract_endpoints
@@ -63,7 +64,8 @@ class RepositoryFixture(unittest.TestCase):
         self.assertEqual(set(result["language_breakdown"]), {"Go", "Python"})
 
     def test_endpoints_expand_flask_methods_and_include_provenance(self):
-        endpoints = extract_endpoints(self.repo)
+        with chdir(self.repo):
+            endpoints = extract_endpoints(".")
         self.assertEqual(
             endpoints,
             [
@@ -101,7 +103,10 @@ class RepositoryFixture(unittest.TestCase):
         )
 
     def test_structural_coverage_is_bounded(self):
-        result = compute_coverage(self.repo)
+        with chdir(self.repo):
+            result = compute_coverage(".")
+            self.assertEqual(find_test_files("."), [Path("tests/test_app.py").resolve()])
+        self.assertEqual(result["test_files"], ["tests/test_app.py"])
         self.assertEqual(result["test_file_count"], 1)
         self.assertEqual(result["test_cases"], 1)
         self.assertEqual(result["source_files"], 2)
@@ -110,7 +115,15 @@ class RepositoryFixture(unittest.TestCase):
 
     def test_deployment_and_database_detection(self):
         self.assertTrue(assess_deployability(self.repo)["dockerfile"])
-        db = detect_db_schema(self.repo)
+        src = self.repo / "src"
+        (src / "schema.sql").write_text("CREATE TABLE items (id INT);", encoding="utf-8")
+        (src / "model.py").write_text("import sqlalchemy\n", encoding="utf-8")
+        (src / "local.sqlite3").touch()
+        with chdir(self.repo):
+            db = detect_db_schema(".")
+        self.assertEqual(db["sql_schema_files"], ["src/schema.sql"])
+        self.assertEqual(db["orm_definition_files"], ["src/model.py"])
+        self.assertEqual(db["sqlite_files"], ["src/local.sqlite3"])
         self.assertEqual(db["db_type"], "postgres")
         self.assertEqual(db["docker_compose_detected_dbs"], ["postgres"])
 

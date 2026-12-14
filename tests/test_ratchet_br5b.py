@@ -253,7 +253,7 @@ class BaselineActionIntegrationTests(unittest.TestCase):
         )
 
         code, values, _stdout, _summary, sarif = result
-        self.assertEqual(argv[argv.index("--baseline") + 1], str(baseline))
+        self.assertEqual(argv[argv.index("--baseline") + 1], str(baseline.resolve(strict=True)))
         self.assertEqual(argv[argv.index("--baseline-sha256") + 1], digest)
         self.assertEqual(
             argv[argv.index("--baseline-origin") + 1],

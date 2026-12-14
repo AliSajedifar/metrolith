@@ -999,10 +999,11 @@ class LocalRunIndependentValidationTests(LocalFixture):
         (output / "user.py").write_bytes(b"untracked = True\n")
         tracked = run / "tracked.py"
         tracked.write_bytes(b"tracked = True\n")
-        git(repository, "add", "--", tracked.relative_to(repository).as_posix())
+        tracked_relative = tracked.resolve(strict=True).relative_to(repository.resolve(strict=True))
+        git(repository, "add", "--", tracked_relative.as_posix())
         with prepare_local_source(repository, config=config) as snapshot:
             self.assertEqual(snapshot.untracked_included_count, 1)
-            self.assertTrue((snapshot.path / tracked.relative_to(repository)).exists())
+            self.assertTrue((snapshot.path / tracked_relative).exists())
             self.assertTrue((snapshot.path / "custom-reports" / "user.py").exists())
             self.assertIs(snapshot.working_tree_state, WorkingTreeState.DIRTY_WORKTREE)
 

@@ -281,7 +281,7 @@ class CanonicalInventoryTests(unittest.TestCase):
         self.assertEqual(inventory.directory_errors[0]["errno"], errno.EACCES)
 
     def test_pruned_subtrees_are_not_opened_or_hashed(self):
-        repo = self._repo()
+        repo = self._repo().resolve(strict=True)
         (repo / "src").mkdir()
         (repo / "src" / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
         for dirname in ("node_modules", "build", "dist", "vendor"):

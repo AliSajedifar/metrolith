@@ -251,7 +251,7 @@ def _extract_python(content, path, repo_path, results, seen):
 def extract_endpoints(repo_path, language_hint=None, inventory=None):
     """Return deduplicated endpoints with their source file."""
     del language_hint  # File extensions are more reliable in polyglot repositories.
-    repo_path = Path(repo_path)
+    repo_path = Path(repo_path).resolve()
     if not repo_path.is_dir():
         raise FileNotFoundError(f"Repository path does not exist: {repo_path}")
 

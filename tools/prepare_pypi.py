@@ -25,8 +25,8 @@ from release_verify import ReleaseVerifier, archive_digests, verification_enviro
 VERSION = "4.1.0"
 FILENAMES = (f"metrolith-{VERSION}-py3-none-any.whl", f"metrolith-{VERSION}.tar.gz")
 # Frozen only for the reviewed manual publishing path. Verify every new payload independently.
-BASELINE_RUNTIME = "18b2f3f9ac202b79cffbe7519dfbc6ffd3148ee0076271cf46f2efe2d77fbed5"
-BASELINE_PRODUCER = "sha256:4ba47dca32499d3d45b46644c90ac1dbd54bc2246c2cdb972b2a7837750a4d89"
+BASELINE_RUNTIME = "a871b4d09fe183b380cb0f44d74e8a9fca84cf755644d13c2d1bb0e4207b8d0e"
+BASELINE_PRODUCER = "sha256:7ec5d85edbcdb2d806290914c1c2428dc48beb5de262607e216888db93ccd9ac"
 LOGO_URL = "https://raw.githubusercontent.com/AliSajedifar/metrolith/af49510a0d44dd14cb18e11ec86aaee0a3bfa57c/docs/assets/Logo.png"
 
 

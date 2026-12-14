@@ -12,7 +12,7 @@ from tests.test_local_analysis import LocalFixture, git
 
 class PreparationTests(LocalFixture):
     def test_plain_directory_enumeration_failure_is_not_empty(self):
-        repo=self.make_plain_directory()
+        repo=self.make_plain_directory().resolve(strict=True)
         original=os.scandir
         def deny(path):
             # POSIX cleanup may scan a directory descriptor; deny only the source path.

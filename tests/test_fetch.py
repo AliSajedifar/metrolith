@@ -355,8 +355,8 @@ class FetchReliabilityTests(unittest.TestCase):
             self.assertEqual(result["fetch_status"], "success")
             self.assertTrue(temp_parent.is_dir())
             self.assertEqual(len(seen_staging), 1)
-            self.assertIn(temp_parent, seen_staging[0].parents)
-            self.assertFalse(list(temp_parent.glob("archlens_*")))
+            self.assertIn(temp_parent.resolve(strict=True), seen_staging[0].resolve().parents)
+            self.assertFalse(any(temp_parent.iterdir()))
 
     def test_permission_error_move_is_retried(self):
         with tempfile.TemporaryDirectory() as directory:

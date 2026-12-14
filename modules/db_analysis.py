@@ -40,7 +40,7 @@ DB_SERVICES = [
 # ===============================================================
 def detect_sql_schema(repo_path, inventory=None):
     schemas = []
-    repo_path = Path(repo_path)
+    repo_path = Path(repo_path).resolve()
 
     for path in iter_repository_files(repo_path, extensions=SQL_FILE_EXTENSIONS, inventory=inventory):
         schemas.append(path.relative_to(repo_path).as_posix())
@@ -52,7 +52,7 @@ def detect_sql_schema(repo_path, inventory=None):
 # ===============================================================
 def detect_orm_definitions(repo_path, inventory=None):
     orm_files = []
-    repo_path = Path(repo_path)
+    repo_path = Path(repo_path).resolve()
 
     extensions = {".py", ".java", ".kt", ".go", ".cs", ".rb", ".php"}
     for path in iter_repository_files(repo_path, extensions=extensions, include_tests=False, inventory=inventory):
@@ -87,7 +87,7 @@ def detect_docker_compose_dbs(repo_path, inventory=None):
 # FUNCTION: DETECT SQLITE FILES
 # ===============================================================
 def detect_sqlite_files(repo_path, inventory=None):
-    repo_path = Path(repo_path)
+    repo_path = Path(repo_path).resolve()
     sqlite_files = []
 
     for path in iter_repository_files(repo_path, extensions={".sqlite", ".sqlite3", ".db"}, inventory=inventory):

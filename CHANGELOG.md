@@ -46,6 +46,9 @@
 
 ### Measurement, performance and compatibility
 
+- Resolve repository roots consistently when reporting endpoint, test and
+  database paths. Relative inputs such as `.` and Windows short paths now
+  produce the same repository-relative names as the full path.
 - Check actual backtest cohorts before rejecting a large decision estimate.
   Count excluded functions once per cutoff, skip comparisons for empty
   cohorts and charge draws only to sampled rankings. Retain the resource

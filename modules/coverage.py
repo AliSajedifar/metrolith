@@ -28,7 +28,7 @@ TEST_PATTERNS = {
 
 
 def find_test_files(repo_path, inventory=None):
-    repo_path = Path(repo_path)
+    repo_path = Path(repo_path).resolve()
     if not repo_path.is_dir():
         raise FileNotFoundError(f"Repository path does not exist: {repo_path}")
     return [
@@ -55,16 +55,13 @@ def compute_coverage(repo_path, language_hint=None, inventory=None):
     that signal to 0..1 for backward-compatible classification/reporting.
     """
     del language_hint
-    repo_path = Path(repo_path)
+    repo_path = Path(repo_path).resolve()
     all_sources = list(iter_source_files(repo_path, include_tests=True, inventory=inventory))
     test_files = [
         path for path in all_sources if is_test_file(path.relative_to(repo_path))
     ]
-    production_files = [
-        path for path in all_sources if not is_test_file(path.relative_to(repo_path))
-    ]
     total_test_cases = sum(count_test_cases(path, inventory) for path in test_files)
-    source_count = len(production_files)
+    source_count = len(all_sources) - len(test_files)
     density = total_test_cases / source_count if source_count else 0.0
 
     return {

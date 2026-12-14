@@ -336,8 +336,9 @@ print(json.dumps({
                 report["entry_points"]["archlens"], "pipeline:archlens_compat_main"
             )
             self.assertEqual(report["entry_points"]["arch-bench"], "pipeline:deprecated_main")
-            self.assertEqual(Path(report["legacy_base"]), root)
-            self.assertFalse(Path(report["legacy_base"]).is_relative_to(target))
+            legacy_base = Path(report["legacy_base"]).resolve(strict=True)
+            self.assertEqual(legacy_base, root.resolve(strict=True))
+            self.assertFalse(legacy_base.is_relative_to(target.resolve(strict=True)))
             # The package must not merely be present in the archive; it must
             # import and answer from the installed distribution under `-P`.
             self.assertEqual(report["complexity_contract_version"], "2.0.0")
