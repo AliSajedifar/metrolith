@@ -45,8 +45,12 @@ do not interchange it with this measurement projection hash.
 ## Comparing Runs
 
 The examples in this section use Metrolith 4.1.0. Replace `A` and
-`B` with printed Run directories. The two comparison modes answer different
-questions.
+`B` with printed Run directories. If you need a small pair of Runs,
+use the [two-revision recipe](USAGE.md#b-compare-two-revisions).
+The first two commands apply to that pair directly. The last two use
+`inventory` as an example subject selector. Replace it with the subject
+key in your Run's `catalog.csv` or omit `--repo "inventory"` for a single
+project.
 
 ```console
 metrolith compare "A" "B"
@@ -240,6 +244,41 @@ internal consistency, without authenticating the producer.
 Use `metrolith schema list` to identify installed schema names. These
 versions evolve separately from the Run Artifact Schema and the metric
 contracts.
+
+## Report a history study
+
+The [seven-commit walkthrough](RESEARCH_WORKFLOW.md) shows how the four
+research commands share evidence. For an independent replication, retain
+the commands and original JSON for each stage. The following items make a
+reported result interpretable even when readers cannot access the source.
+
+| Record | Why it matters |
+|---|---|
+| Metrolith version and commit or wheel digest, Python and Git versions, platform, dependency lock | Two installations can report the same version while containing different code. |
+| Repository, full endpoint SHAs, first-parent order, shallow status, included and excluded roots | A branch can move. A filtered or truncated history changes the population. |
+| Unit of observation, counts before and after exclusions, coverage and unresolved matches | A function appearing at six cutoffs contributes up to six observations. |
+| Metrics, thresholds, tie treatment and matching rule | A metric can change a review list even when the file total stays fixed. |
+| Lookback, horizon, stride, cohort, cost model, packing, seed and draws | A review budget expressed as a function count can cover very different amounts of code. |
+| For Lineage, event file, source of each mapping, tool version and review status | An extracted helper can belong to more than one caller. The supplied event determines the group. |
+
+Use the fields that apply to the study. For example, a snapshot ranking
+has no follow-up window. For a temporal comparison, report **edited, stable
+and unknown** counts separately. Include bounds for unknown outcomes and
+identify any uncertainty from sampled tie orders. A range over missing
+outcomes answers a different question from a statistical confidence interval.
+
+To check a saved study, reopen it with the original command and `--from-json`
+without changing its settings. Compare coverage and measurements at the same
+commits. Backtest and Lineage also record `decision_sha256` at each cutoff.
+When testing whether a future suffix affects earlier decisions, compare
+the digest at the same cutoff under identical pre-cutoff inputs and settings.
+Later outcomes can change independently. A matching decision hash alone
+cannot establish the accuracy of the mappings or the authenticity of the source.
+
+Before sharing files, inspect paths, repository names and embedded source
+evidence. Retain the original evidence privately if it cannot be published.
+See the [backtest study checklist](TEMPORAL_BACKTESTING.md#plan-a-defensible-comparison)
+and [Lineage evidence contract](COMPLEXITY_REDISTRIBUTION.md#json-contract-and-python-api).
 
 ## Standalone output contracts
 

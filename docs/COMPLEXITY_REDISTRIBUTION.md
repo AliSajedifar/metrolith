@@ -6,12 +6,18 @@ coincide with unrelated edits. `metrolith lineage` separates changes in the
 caller, the connected group and the underlying decision sites. It also checks
 which functions a review budget would actually cover.
 
-Use [Metrolith 4.1.0](../README.md#run-the-410-examples) with CPython 3.13
-and Git on PATH for initial
-measurement. The command reads local Git objects in a regular or bare repository.
-It creates no worktree or analysis Run and makes no network requests. Reviewed
-events and precomputed detector output are both supported. A saved Lineage
-study can be checked and replayed without the repository, detector or event files.
+[Local experiment](#try-it-in-a-new-directory) · [Event formats](#supply-relationships) · [Review costs](#realized-review-and-cost) · [Texar case](#reproduce-the-texar-extraction) · [Benchmark](#reproduce-the-benchmark)
+
+**What you supply.** Use [Metrolith 4.1.0](../README.md#run-the-410-examples)
+with CPython 3.13, Git on PATH and local Python history. Supply extraction
+or inline relationships from a review or a detector. The example below
+includes the relationships, so you can run it without installing a detector.
+
+Lineage reads local Git objects in a regular or bare repository. It creates
+no worktree or analysis Run and makes no network requests. A saved Lineage
+study can be checked and replayed without the repository, detector or event
+files. See the [combined study](RESEARCH_WORKFLOW.md) for a comparison with
+function-level rankings and backtesting.
 
 ## Try it in a new directory
 
@@ -503,14 +509,23 @@ repository or revision as a diagnostic without invented measurements.
 
 ## Reproduce the Texar extraction
 
-From the checkout root, use a local [Texar](https://github.com/asyml/texar)
-repository containing the pinned objects, here named `texar.git`. The mapping
+Start beside the `metrolith-src` directory from the
+[installation steps](../README.md#run-the-410-examples). If you already have
+a [Texar](https://github.com/asyml/texar) repository containing the pinned
+objects, use its path in place of `texar.git` and skip the clone.
+Otherwise, acquire the repository once.
+
+```console
+git clone --bare https://github.com/asyml/texar.git texar.git
+```
+
+The [mapping](../examples/lineage-texar.json)
 comes from the [get_class extraction](https://github.com/asyml/texar/commit/0b93811a3ed5b8098190ada79695b86397372e8b)
 in the exploratory Python sample. It is an illustrative transcription,
 separate from any independent reviewer study.
 
 ```console
-metrolith lineage texar.git --repository asyml/texar --base 4b1f3335b3aea218de54d22dea5b05a4d1faa908 --head e02f1a379696f66da7c2aff83e1f4af52f894614 --events examples/lineage-texar.json --horizon 50 --budgets 10,10% --format json --output texar.json
+metrolith lineage texar.git --repository asyml/texar --base 4b1f3335b3aea218de54d22dea5b05a4d1faa908 --head e02f1a379696f66da7c2aff83e1f4af52f894614 --events metrolith-src/examples/lineage-texar.json --horizon 50 --budgets 10,10% --format json --output texar.json
 metrolith lineage --from-json texar.json --format html --output texar.html
 metrolith lineage --from-json texar.json --cohort established --format html --output texar-established.html
 ```
@@ -540,12 +555,22 @@ some file evidence is unavailable. The two focal outcomes remain observed.
 
 ## Reproduce the benchmark
 
-Use local mirrors named `mirrors/texar.git`, `mirrors/dit.git` and
-`mirrors/ffmpeg-python.git`. Obtain the exact
-[Python labels](https://raw.githubusercontent.com/tsantalis/RefactoringMiner/830811b773a7dad84e5d1befdee797b04039b964/src/test/resources/oracle/python-dataset/data.json)
-as `data.json`. The [replication script](../examples/lineage_replication.py)
-checks SHA-256 `f79b0dbd32bf452323d56f1609fb639165cea316d02d6df699761f98a2dfdb18`.
-The first command writes a new directory. The second verifies it offline.
+This optional experiment needs three Git histories and the pinned
+[Python labels](https://raw.githubusercontent.com/tsantalis/RefactoringMiner/830811b773a7dad84e5d1befdee797b04039b964/src/test/resources/oracle/python-dataset/data.json).
+Save the linked file as `data.json` in a fresh directory. From that same
+directory, acquire any repositories you do not already have.
+
+```console
+git clone --bare https://github.com/asyml/texar.git mirrors/texar.git
+git clone --bare https://github.com/dit/dit.git mirrors/dit.git
+git clone --bare https://github.com/kkroening/ffmpeg-python.git mirrors/ffmpeg-python.git
+```
+
+The [replication script](../examples/lineage_replication.py) checks SHA-256
+`f79b0dbd32bf452323d56f1609fb639165cea316d02d6df699761f98a2dfdb18`
+for the labels. The first command writes a new directory. The second
+verifies it offline. Open `replication/summary.json` for counts and
+`replication/results.csv` for the per-case evidence.
 
 ```console
 python -m examples.lineage_replication replication --mirrors mirrors --benchmark data.json

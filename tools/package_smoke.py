@@ -1,4 +1,4 @@
-"""Upload-free package checks; one tiny example, never full qualification."""
+"""Check packaging, the local tutorial and four installed research commands without uploading."""
 
 from __future__ import annotations
 

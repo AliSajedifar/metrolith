@@ -2,6 +2,36 @@
 
 ## 4.1.0 - unreleased
 
+### Research workflows
+
+[Follow one seven-commit example](docs/RESEARCH_WORKFLOW.md) through all four commands.
+
+- Add `metrolith evolution` for direct comparisons and first-parent histories.
+  Trace cyclomatic and cognitive complexity, inspect proposed renames and moves,
+  and find increases hidden by file aggregates. Include stable files with
+  `--all-files`. Review text, Markdown or interactive offline HTML, or export
+  observations to CSV. Reopen saved `metrolith-evolution` JSON
+  format 1.0.0 without repeating the analysis. Existing Run, Changed Code
+  and Policy contracts retain their meanings.
+- Add `metrolith sensitivity` for snapshots, completed Runs and Git transitions.
+  Compare rankings, review budgets with ties, directions and user-defined
+  thresholds, including the exact range that keeps every flag stable.
+  Save replayable JSON, function and decision CSVs, text, Markdown
+  or a self-contained HTML report. See the [guide](docs/METRIC_SENSITIVITY.md).
+- Add `metrolith backtest` for [budget-aware temporal backtesting](docs/TEMPORAL_BACKTESTING.md).
+  Compare function rankings against later body edits over first-parent Git
+  history, vary review costs and separate unknown outcomes from sampling error.
+  Reopen versioned studies offline and export an interactive HTML report,
+  text, Markdown or four CSV tables.
+- Add `metrolith lineage` for [refactoring-aware complexity redistribution](docs/COMPLEXITY_REDISTRIBUTION.md).
+  Bind reviewed or imported Python Extract Method and Inline Method events
+  to first-parent Git snapshots. Reconcile predicate sites, price shared
+  helpers once, compare live and fixed rankings, and follow later body edits.
+  Include versioned offline replay, HTML and research CSVs, a seven-commit
+  demo and a pinned replication for Texar, dit and ffmpeg-python.
+
+### Installation and verification
+
 - Report Git as optional in `doctor` until a source mode requires it. Plain
   directories and the local tutorial work with a Git-free installation.
 - Exercise all four research commands and their offline HTML reports from
@@ -13,6 +43,9 @@
   Run the wheel policy build and action integration cases in the full suite
   once. Stream source archive normalization and compare exported file hashes
   to reduce memory use during packaging.
+
+### Measurement, performance and compatibility
+
 - Check actual backtest cohorts before rejecting a large decision estimate.
   Count excluded functions once per cutoff, skip comparisons for empty
   cohorts and charge draws only to sampled rankings. Retain the resource
@@ -79,31 +112,6 @@
   Run optional cognitive reference checks for each available language.
   Use platform-specific paths for [reference tools](docs/DEVELOPMENT.md#optional-differential-reference-tests)
   and report missing optional packages separately from comparison failures.
-
-- Add `metrolith lineage` for [refactoring-aware complexity redistribution](docs/COMPLEXITY_REDISTRIBUTION.md).
-  Bind reviewed or imported Python Extract Method and Inline Method events
-  to first-parent Git snapshots. Reconcile predicate sites, price shared
-  helpers once, compare live and fixed rankings, and follow later body edits.
-  Include versioned offline replay, HTML and research CSVs, a seven-commit
-  demo and a pinned replication for Texar, dit and ffmpeg-python.
-
-- Add `metrolith backtest` for [budget-aware temporal backtesting](docs/TEMPORAL_BACKTESTING.md).
-  Compare function rankings against later body edits over first-parent Git
-  history, vary review costs and separate unknown outcomes from sampling error.
-  Reopen versioned studies offline and export an interactive HTML report,
-  text, Markdown or four CSV tables.
-- Add `metrolith sensitivity` for snapshots, completed Runs and Git transitions.
-  Compare rankings, review budgets with ties, directions and user-defined
-  thresholds, including the exact range that keeps every flag stable.
-  Save replayable JSON, function and decision CSVs, text, Markdown
-  or a self-contained HTML report. See the [guide](docs/METRIC_SENSITIVITY.md).
-- Add `metrolith evolution` for direct comparisons and first-parent histories.
-  Trace cyclomatic and cognitive complexity, inspect proposed renames and moves,
-  and find increases hidden by file aggregates. Include stable files with
-  `--all-files`. Review text, Markdown or interactive offline HTML, or export
-  observations to CSV. Reopen saved `metrolith-evolution` JSON
-  format 1.0.0 without repeating the analysis. Existing Run, Changed Code
-  and Policy contracts retain their meanings.
 - Local revision reads use the original Git objects and ignore inherited
   paths for other repositories. Bounded JSON reads size the initial buffer
   from the observed file size and keep the original limit if the file grows.

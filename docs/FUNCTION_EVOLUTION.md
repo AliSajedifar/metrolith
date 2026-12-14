@@ -1,33 +1,24 @@
 # Function evolution across Git history
 
-Which function became more complex while its file looked unchanged? Did an
-increase persist, or did a later commit undo it? Did the function change names
-or move? `metrolith evolution` measures committed trees and proposes
-one-to-one correspondences between their functions and methods.
+In [one change to Metrolith](#inspect-a-real-change), a function's cyclomatic
+complexity (CC) rose by three and a second function's fell by three. The file
+total stayed at 169. `metrolith evolution` measures committed trees and proposes
+one-to-one correspondences so you can inspect a rename, move or temporary peak.
+
+[Six-commit demo](#try-a-six-commit-example) · [Real change](#inspect-a-real-change) · [Options](#options-and-outcomes) · [Matching](#how-a-pair-is-proposed) · [CSV analysis](#analyze-the-csv)
 
 Use [Metrolith 4.1.0](../README.md#run-the-410-examples) with CPython 3.13 and Git
 on PATH. The 4.0.x releases predate this command. No extra runtime dependency
 is required. All examples below use a local repository and an external workspace.
 
-To check whether another metric would send different functions to review, pass
-the saved JSON to [metric sensitivity](METRIC_SENSITIVITY.md). The command
-keeps the existing matches, exclusions and step order.
-
-For an extraction or inline operation, [Lineage](COMPLEXITY_REDISTRIBUTION.md)
-connects explicit caller and helper mappings without changing these tracks.
-Supply `--history --all-files` with body evidence, the local Git objects and
-the event file to inspect decision sites and group totals.
-
-To evaluate review rankings against later changes, save `--history --all-files`
-with `--matching exact` or `--matching similar`. The
-[temporal backtest](TEMPORAL_BACKTESTING.md) reconstructs the full populations
-and matches them afresh under its selected linkage rule.
+Planning to reuse the history? The [research walkthrough](RESEARCH_WORKFLOW.md)
+shows which options preserve the evidence for all four analyses.
 
 ## Try a six-commit example
 
 The [example generator](../examples/evolution_demo.py) creates a disposable
-shop repository in a new directory. From a scratch directory with the
-development environment active, run
+shop repository in a new directory. Run these commands outside your source
+tree using the same environment for `python` and `metrolith`.
 
 ```console
 python -m examples.evolution_demo demo-shop
@@ -37,7 +28,7 @@ metrolith evolution --from-json demo-results/history.json --format html --output
 metrolith evolution --from-json demo-results/history.json --function estimate_fee --format csv --output demo-results/fees.csv
 ```
 
-In `history.html`, select **Intermediate peak**. The first fee waiver adds a
+Open `demo-results/history.html` and select **Intermediate peak**. The first fee waiver adds a
 decision while simpler shipping removes one. A documentation commit leaves
 the path untouched. The fee function moves from `rates.py` to `fees.py` and
 becomes `handling_fee`. A temporary rule raises its CC to 5 before it returns
@@ -68,10 +59,19 @@ including untouched sources raises the pair count from 9 to 28. Both scopes
 find two CC increases and two decreases. The r2 fee change now reads 0 because
 the two measured observations were explicitly paired.
 
+### Choose what to keep
+
+| Next question | Evidence to save |
+|---|---|
+| Would another metric select different functions? | Pass the JSON to [Sensitivity](METRIC_SENSITIVITY.md#git-and-offline-replay). It keeps the matches, exclusions and step order. |
+| Would the review list catch later edits? | Save `--history --all-files` with `--matching exact` or `--matching similar`. [Backtest](TEMPORAL_BACKTESTING.md#replay-existing-evidence) rebuilds the population and matches functions under its own linkage rule. |
+| Did decisions move between callers and helpers? | Keep that same full history, the local Git objects and an explicit event file for [Lineage](COMPLEXITY_REDISTRIBUTION.md#reuse-existing-metrolith-history). |
+
 ## Inspect a real change
 
-From a full Metrolith clone containing these commits, run the following command
-once. Use an unused output path.
+From the [installation directory](../README.md#run-the-410-examples), enter
+the clone with `cd metrolith-src`. Any clone containing the two commits works.
+Run the measurement once and use an unused output path.
 
 ```console
 metrolith evolution . --base 045810d160b524b25f31e415eeeba5d176dca0a0 --head fba2097953a66ef5f8aca5acce782c1bdfca2bfb --workspace "../evolution-results" --format json --output "../evolution-results/evidence.json" --progress

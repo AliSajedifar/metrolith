@@ -2,9 +2,17 @@
 
 ## First contribution
 
-See the [installation guide](../README.md#run-the-410-examples) to use the CLI. For a contribution, clone the
-public repository, create a topic branch and use the locked setup below.
-Start with a small documentation example or a focused bug reproduction. Find
+To use the CLI, start with the [installation guide](../README.md#run-the-410-examples).
+For a contribution, start in an empty directory with Git and CPython 3.13.9.
+If you already have a clone, enter it and create your topic branch there.
+
+```console
+git clone https://github.com/AliSajedifar/metrolith.git
+cd metrolith
+git switch -c my-change
+```
+
+Use the [locked setup](#reproducible-source-setup) below. Find
 the owning module in [Architecture](ARCHITECTURE.md), read its contract, make the
 smallest change and run the specific affected test module. Describe observed
 before/after behavior and exact checks in your pull request. Preserve fixtures
@@ -26,26 +34,28 @@ for implementation links.
 
 ## Reproducible source setup
 
-Use CPython 3.13.9 and Git on PATH on x86-64 Windows or Ubuntu. Start each block
-in the root of a **disposable extracted source copy** containing `pyproject.toml`.
-Build/editable installation creates `build/` and egg-info there. Use empty sibling
-venvs with no system-site-packages. The [beginner setup](../README.md) installs the
-runtime; this guide separately provisions build/test and artifact-validation tools.
-No shell activation, global tool installation or PowerShell policy change is needed.
+Use CPython 3.13.9 and Git on PATH on x86-64 Windows or Ubuntu. Start in
+the root of your checkout or an extracted source copy containing `pyproject.toml`.
+Local builds create ignored `build/` and egg-info directories. Keep the
+environments and distributions outside the tree. Use an empty sibling
+directory for each environment and choose the block for your platform.
+The last line of each block puts the development tools first on PATH in
+the current shell. No global installation or PowerShell policy change is needed.
 
 ## Maintainer build/test environment
 
-PowerShell (`python` must be your CPython 3.13.9 executable; a quoted absolute
-interpreter path with `&` also works):
+In PowerShell, check that `py -3.13` selects CPython 3.13.9. A quoted
+absolute interpreter path with `&` also works.
 
 ```powershell
-python --version
+py -3.13 --version
 git --version
-python -m venv ../metrolith-dev
+py -3.13 -m venv ../metrolith-dev
 & ../metrolith-dev/Scripts/python.exe -m pip install --require-hashes -r requirements/release-verification.lock
 & ../metrolith-dev/Scripts/python.exe -m pip install --no-build-isolation --no-deps -e .
 & ../metrolith-dev/Scripts/python.exe -m pip check
 & ../metrolith-dev/Scripts/python.exe -m build --no-isolation --outdir ../metrolith-dist
+$env:PATH = "$((Resolve-Path '../metrolith-dev/Scripts').Path);$env:PATH"
 ```
 
 Ubuntu:
@@ -58,6 +68,7 @@ python3.13 -m venv ../metrolith-dev
 ../metrolith-dev/bin/python -m pip install --no-build-isolation --no-deps -e .
 ../metrolith-dev/bin/python -m pip check
 ../metrolith-dev/bin/python -m build --no-isolation --outdir ../metrolith-dist
+export PATH="$(cd ../metrolith-dev/bin && pwd):$PATH"
 ```
 
 This intentionally uses the complete hash-verified build environment with
@@ -65,16 +76,18 @@ This intentionally uses the complete hash-verified build environment with
 backend. Ordinary source installation still uses the exact backend pin in
 `pyproject.toml`. Do not pass the full runtime/test lock as build constraints.
 
-Run only tests affected by your change. For the focused documentation checks,
-from the same source root:
+Start with tests affected by your change. For documentation changes, run
+these checks in the same shell from the source root.
 
-```powershell
-& ../metrolith-dev/Scripts/python.exe -m pytest -p no:cacheprovider tests/test_release_documentation.py
+```console
+python -m pytest -p no:cacheprovider tests/test_release_documentation.py
+metrolith doctor --format text
 ```
 
-```bash
-../metrolith-dev/bin/python -m pytest -p no:cacheprovider tests/test_release_documentation.py
-```
+Verify examples in a new directory outside the checkout. The
+[research walkthrough](RESEARCH_WORKFLOW.md) supplies the expected values
+for one complete experiment. To test the installed wheel independently
+of the editable checkout, see [Build & smoke](#build--smoke-scope).
 
 Fixtures may deliberately contain invalid syntax, excluded directory names or
 legacy formats. Do not compile or rename them indiscriminately. Historical
@@ -234,7 +247,7 @@ producer identities for the intended version.
 
 ## Release engineering: separate artifact-validation environment
 
-Stay in the same extracted-source root. The complete pinned Twine closure in
+Stay in the same source root. The complete pinned Twine closure in
 [artifact-validation.lock](../requirements/artifact-validation.lock) includes
 the platform-specific Windows/Linux dependencies. It is not a runtime extra.
 

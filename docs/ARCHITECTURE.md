@@ -1,9 +1,11 @@
-# Architecture: from source to inspectable evidence
+# How Metrolith turns source code into evidence
 
 Metrolith's CLI coordinates acquisition, inventory, language-specific measurement
-and evidence writing. Consumers then validate and derive reports or evaluate
-explicit user rules. This page describes the implementation; linked contracts
-define the normative semantics.
+and evidence writing. Consumers validate the evidence before rendering a
+report or evaluating a rule. The linked contracts define the measurements.
+For a runnable example, follow the [research walkthrough](RESEARCH_WORKFLOW.md).
+
+## Source analysis and reporting
 
 ```mermaid
 flowchart LR
@@ -50,6 +52,34 @@ flowchart LR
    [duplication](../modules/duplication/), [Hotspots](../modules/hotspots.py),
    [Changed Code](../modules/changed_code.py) and [function evolution](../modules/evolution/)
    have separate evidence contracts.
+
+## How the four history analyses connect
+
+The commands share source measurements and matching rules. Each answers
+a different question and writes its own versioned document. You can start
+with any one of them.
+
+```mermaid
+flowchart TD
+  G[Local Git objects] --> E[Function evolution]
+  R[One snapshot or Run] --> S[Metric sensitivity]
+  E -->|Matched functions| S
+  G --> B[Temporal backtest]
+  E -->|Full history with body evidence| B
+  S -->|Embedded full history| B
+  G --> L[Complexity redistribution]
+  M[Reviewed or detected Python events] --> L
+  B -.->|Optional history for verification| L
+```
+
+- **Identity** comes from symbols and syntax. Metrics enter the comparison
+  after functions have been paired.
+- **Review decisions** use only the information available at the cutoff.
+  The temporal analyses record the decision hash before following later edits.
+- **Refactoring events** can connect multiple callers and helpers. They
+  require explicit relationships and local Git objects even when a prior
+  study supplies the history. [Supported inputs](COMPLEXITY_REDISTRIBUTION.md#reuse-existing-metrolith-history)
+  include complete Evolution and Sensitivity histories as well as Backtest.
 
 ## Function evolution
 

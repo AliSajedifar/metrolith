@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import re
+import shlex
 import tomllib
 import unittest
 from pathlib import Path
@@ -44,6 +45,26 @@ class ReleaseDocumentationTests(unittest.TestCase):
         for command in ("analyze", "diff", "duplication", "changed", "evolution", "sensitivity", "backtest", "lineage"):
             with self.subTest(command=command):
                 self.assertIn(f"metrolith {command}", self.readme + self.usage)
+
+    def test_documented_cli_examples_parse_without_running_commands(self):
+        """Catch obsolete flags and invalid combinations without executing Markdown."""
+        parser = pipeline.build_cli()
+        documents = [
+            REPOSITORY / "README.md",
+            REPOSITORY / "examples" / "README.md",
+            *sorted((REPOSITORY / "docs").glob("*.md")),
+        ]
+        fences = re.compile(r"^```(?:console|powershell|bash|sh)\n(.*?)^```$", re.M | re.S)
+        for path in documents:
+            for block in fences.findall(path.read_text(encoding="utf-8")):
+                for line in block.splitlines():
+                    if not line.startswith("metrolith "):
+                        continue
+                    args = shlex.split(line)[1:]
+                    if "--help" in args or "--version" in args:
+                        continue  # These actions exit before normal argument validation.
+                    with self.subTest(path=path.relative_to(REPOSITORY), command=line):
+                        parser.parse_args(args)
 
     def test_function_evolution_examples_and_matching_contract_are_discoverable(self):
         guide = (REPOSITORY / "docs/FUNCTION_EVOLUTION.md").read_text(encoding="utf-8")

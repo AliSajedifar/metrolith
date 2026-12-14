@@ -4,10 +4,11 @@ Learn to read source scope, choose a callable for closer inspection, and interpr
 duplication alongside its coverage. Open the [recorded Story](https://metrolith.dev/demo)
 and follow its links into Explorer.
 
-This is recorded hosted evidence, not a fresh run with the latest published CLI,
-a benchmark or a proven defect assessment. The CLI's `metrolith report` creates a
-separate offline HTML report. [Identity and provenance](#know-which-evidence-you-are-reading)
-remain available below, including the original 3.8.0 producer and later evaluator.
+This walkthrough uses a fixed hosted example. Check its
+[original 3.8.0 producer and later evaluator](#know-which-evidence-you-are-reading)
+before comparing measurements. To generate an offline report for your
+own code, use [`metrolith report`](USAGE.md#first-successful-analysis).
+For a current 4.1.0 experiment, try the [seven-commit study](RESEARCH_WORKFLOW.md).
 
 ## 1. Count the population before interpreting its size
 

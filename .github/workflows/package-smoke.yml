@@ -49,7 +49,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          echo 'Ubuntu package build, strict Twine, focused documentation/publication guards and one installed local example. Full engine suite: NOT RUN. No upload.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Ubuntu package build, strict Twine, documentation checks, installed local tutorial and four research commands with offline HTML replay. Full engine suite: NOT RUN. No upload.' >> "$GITHUB_STEP_SUMMARY"
           if test -f "$RUNNER_TEMP/package-checks/checks/summary.json"; then
             cat "$RUNNER_TEMP/package-checks/checks/summary.json" >> "$GITHUB_STEP_SUMMARY"
           fi

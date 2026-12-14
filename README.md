@@ -4,143 +4,69 @@
   Metrolith
 </h1>
 
-[![PyPI](https://img.shields.io/pypi/v/metrolith)](https://pypi.org/project/metrolith/)
+[![CI](https://github.com/AliSajedifar/metrolith/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AliSajedifar/metrolith/actions/workflows/ci.yml?query=branch%3Amain)
 [![Build & smoke](https://github.com/AliSajedifar/metrolith/actions/workflows/package-smoke.yml/badge.svg?branch=main)](https://github.com/AliSajedifar/metrolith/actions/workflows/package-smoke.yml?query=branch%3Amain)
+[![PyPI](https://img.shields.io/pypi/v/metrolith)](https://pypi.org/project/metrolith/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://github.com/AliSajedifar/metrolith/blob/main/LICENSE)
 
-**Evidence, not scores.**
+**Metrolith is a local CLI for static analysis and software evolution research.**
+Measure a codebase, follow functions across Git commits and test how your choice of metric or review budget changes what you find.
 
-Metrolith is a local-first, multi-language static-analysis CLI. It produces versioned code metrics and offline reports so you can investigate a source tree, inspect complex functions, and compare changes between revisions. You choose which duplication analyses, history studies and policy rules to run.
+**Languages:** Python, Java, JavaScript/TypeScript and Go. Coverage varies by language. Refactoring analysis currently targets Python.
 
-In **4.1.0** you can [follow a function through Git history](https://github.com/AliSajedifar/metrolith/blob/main/docs/FUNCTION_EVOLUTION.md), [compare metric rankings](https://github.com/AliSajedifar/metrolith/blob/main/docs/METRIC_SENSITIVITY.md), [test a review budget against later edits](https://github.com/AliSajedifar/metrolith/blob/main/docs/TEMPORAL_BACKTESTING.md) and [trace decisions through Python refactorings](https://github.com/AliSajedifar/metrolith/blob/main/docs/COMPLEXITY_REDISTRIBUTION.md). Each study records its inputs, exclusions and matching limits. Save JSON once to reopen the study offline.
+[Run the examples](https://github.com/AliSajedifar/metrolith#run-the-410-examples) · [Research walkthrough](https://github.com/AliSajedifar/metrolith/blob/main/docs/RESEARCH_WORKFLOW.md) · [CLI reference](https://github.com/AliSajedifar/metrolith/blob/main/docs/USAGE.md) · [Recorded demo](https://metrolith.dev/demo)
 
-**Languages:** Python, Java, JavaScript/TypeScript and Go. Parsing and measurement coverage are language-specific.
+## What can a file total hide?
 
-[Try online](https://metrolith.dev/#try) · [Explore a recorded demo](https://metrolith.dev/demo) · [Install from PyPI](https://pypi.org/project/metrolith/) · [Read the guide](https://github.com/AliSajedifar/metrolith/blob/main/docs/USAGE.md)
+In [one Metrolith commit](https://github.com/AliSajedifar/metrolith/blob/main/docs/FUNCTION_EVOLUTION.md#inspect-a-real-change), a file's total cyclomatic complexity (CC) stayed at **169**. Its maximum also stayed at **35**. Two functions changed.
 
-## Three questions to start with
+| Function | CC before | CC after | Change |
+|---|---:|---:|---:|
+| `extract_candidates` | 14 | 17 | **+3** |
+| `_python_candidate` | 13 | 10 | **−3** |
 
-- **What is in this source tree?** Inspect languages, files, code size, classes/structs and methods/functions alongside inclusion reasons and explicit measurement coverage.
-- **Where should I look more closely?** Read callable complexity, then request lexical or structural duplication evidence separately. Their populations overlap, so adding group counts can double count code.
-- **What changed between revisions?** Use Diff for revision or Run comparisons and Changed Code for explicit base and head revisions.
+**Evidence, not scores.** Metrolith keeps the underlying measurements, proposed matches and exclusions. You can inspect each decision in an offline HTML report, export CSV for analysis or reopen a study from JSON.
 
-For how these pieces fit together, see [Architecture](https://github.com/AliSajedifar/metrolith/blob/main/docs/ARCHITECTURE.md).
+| Research question | Command | What you can inspect |
+|---|---|---|
+| Did an increase survive a rename or a move? | [`evolution`](https://github.com/AliSajedifar/metrolith/blob/main/docs/FUNCTION_EVOLUTION.md) | Function histories, temporary peaks and ambiguous matches |
+| Would another metric send different functions to review? | [`sensitivity`](https://github.com/AliSajedifar/metrolith/blob/main/docs/METRIC_SENSITIVITY.md) | Top K overlap under ties, opposing changes and threshold crossings on the same functions |
+| Which review list caught more later edits? | [`backtest`](https://github.com/AliSajedifar/metrolith/blob/main/docs/TEMPORAL_BACKTESTING.md) | Rankings frozen at historical cutoffs, count and code budgets, and unobserved outcomes |
+| Where did the decisions go after a refactoring? | [`lineage`](https://github.com/AliSajedifar/metrolith/blob/main/docs/COMPLEXITY_REDISTRIBUTION.md) | Caller and helper totals, matched predicates and shared costs for supplied Python extraction or inline events |
 
 ## Run the 4.1.0 examples
 
-Use **CPython 3.13** (`>=3.13,<3.14`, tested on 3.13.9) and an empty directory outside the source tree. The four research commands first appear in 4.1.0. If `metrolith --version` reports 4.0.x, install this source tree in a fresh environment. In the commands below, `../metrolith` is the directory containing this version of `pyproject.toml`. Substitute its actual path.
+Use **CPython 3.13** (tested on 3.13.9) and **Git**. Start in an empty directory outside your project. The research commands are in the 4.1.0 source on `main`. The 4.0.x packages on PyPI predate them.
 
-**PowerShell** with CPython 3.13 on PATH
+**1. Create a virtual environment** in the shell you use.
+
+Windows PowerShell (use `python` in place of `py -3.13` if `python --version` already shows 3.13)
 
 ```powershell
-python --version
-python -m venv metrolith-user
-& "./metrolith-user/Scripts/python.exe" -m pip install "../metrolith"
-$env:PATH = "$((Resolve-Path './metrolith-user/Scripts').Path);$env:PATH"
-metrolith --version
-metrolith doctor --format text
-metrolith example run --local
+py -3.13 -m venv .venv
+$env:PATH = "$((Resolve-Path './.venv/Scripts').Path);$env:PATH"
 ```
 
-**Ubuntu or another POSIX shell**
+Linux or macOS
 
 ```bash
-python3.13 -m venv metrolith-user
-. ./metrolith-user/bin/activate
-python -m pip install "../metrolith"
+python3.13 -m venv .venv
+. .venv/bin/activate
+```
+
+**2. Install and run** in the same shell on either platform.
+
+```console
+git clone --branch main https://github.com/AliSajedifar/metrolith.git metrolith-src
+python -m pip install ./metrolith-src
 metrolith --version
 metrolith doctor --format text
 metrolith example run --local
 ```
 
-Installation may download dependencies. The installed example runs offline. Metrolith 4.1.0 can analyze ordinary directories outside Git and run the local tutorial without Git. Install Git on PATH for worktrees, committed revisions, history, remote acquisition and the Git examples below. For an editable installation with exact dependency hashes, follow [Development](https://github.com/AliSajedifar/metrolith/blob/main/docs/DEVELOPMENT.md#reproducible-source-setup).
+Expect `Metrolith 4.1.0` and a small Python and JavaScript project with **22 code lines, 2 files, 0 classes/structs and 4 methods/functions**. Open the printed `summary.md` or copy the final `metrolith report` command to create `report.html` beside it.
 
-## Quickstart from PyPI
-
-To try the latest release, use a fresh, active CPython 3.13 environment in an empty directory. Check Git availability first because 4.0.x requires it even for directory snapshots.
-
-```console
-git --version
-python -m pip install metrolith
-metrolith --version
-metrolith doctor --format text
-metrolith example run --local
-```
-
-To reproduce a study that used the previous release, run `python -m pip install "metrolith==4.0.1"` in a separate environment. Record the package version, Python version and source revision with the results.
-
-The bundled example measures **22 code lines, 2 source files, 0 classes/structs and 4 methods/functions**. Zero classes is a measured result. Open `summary.md` in the printed Run directory to inspect the values and coverage.
-
-Metrolith 4.1.0 writes [Artifact Schema 1.13.0](https://github.com/AliSajedifar/metrolith/blob/main/docs/ARTIFACT_CONTRACTS_V35.md#reading-current-csv-tables) and reads 1.12 Runs from 4.0.x. Use the newer reader to compare old and new results. See [source selection](https://github.com/AliSajedifar/metrolith/blob/main/docs/USAGE.md#select-the-source-state) and [comparing and reproducing Runs](https://github.com/AliSajedifar/metrolith/blob/main/docs/REPRODUCIBILITY.md#comparing-runs).
-
-Next, change to your project's source directory and run the following command in the same shell.
-
-```console
-metrolith analyze . --workspace "../metrolith-results"
-```
-
-Choose an output workspace outside the analyzed source. This command prints a new **Run directory** for your project under `WORKSPACE/metrolith-output/runs/`. `metrolith analyze .` also works; its default workspace is `METROLITH_HOME` or the current directory. Analysis reads source and writes outputs/cache state in the workspace. See [source modes and locations](https://github.com/AliSajedifar/metrolith/blob/main/docs/USAGE.md#select-the-source-state).
-
-## Evidence and boundaries
-
-Directory snapshots, working snapshots and exact Git revisions record different source identities. A working snapshot is not proof of committed bytes. A **Policy** contains your rules; a **Ratchet** compares selected measurements with a retained baseline and chosen tolerances. Neither supplies universal quality thresholds. Local PASS does not establish protected organizational approval.
-
-`pip install metrolith` installs the CLI and offline reporting. The hosted Story/Explorer is a separate companion to the CLI's offline HTML report. Local source processing and the website's server-side repository processing have different privacy and feasibility boundaries; see the [website guide](https://metrolith.dev/guide).
-
-## Read your first Run
-
-Open `summary.md` in the Run directory for the source you want to inspect. Each invocation prints its own path; use your project's path when reading your project.
-
-Replace `RUN` below with the printed directory, keeping quotes:
-
-```console
-metrolith report "RUN"
-metrolith explain "RUN"
-metrolith validate "RUN"
-```
-
-`report` writes the derived offline view at `RUN/report.html`; open it in a browser. `explain` describes recorded scope and availability. `validate` checks required artifacts and cross-file consistency; it does not rerun analysis or prove source authenticity. Keep the Run's JSON/CSV evidence and fact sheets with the report.
-
-Completion does not mean every measurement is complete. Read **partial**, **unavailable**, **not requested**, and **not applicable** separately from measured zero. Optional analyses are not all executed by `analyze`.
-
-## Trace a function through Git history
-
-From a local repository with at least five commits on its first-parent chain, measure the last four transitions once and reuse the saved evidence.
-
-```console
-metrolith evolution . --base HEAD~4 --head HEAD --history --workspace "../evolution-results" --format json --output "../evolution-results/history.json" --progress
-metrolith evolution --from-json "../evolution-results/history.json" --format html --output "../evolution-results/history.html"
-metrolith evolution --from-json "../evolution-results/history.json" --format csv --output "../evolution-results/observations.csv"
-```
-
-Open `history.html` and select **Hidden increase**. In [one Metrolith commit](https://github.com/AliSajedifar/metrolith/blob/main/docs/FUNCTION_EVOLUTION.md#inspect-a-real-change), the cyclomatic complexity of `extract_candidates` rose from 14 to 17 while `_python_candidate` fell from 13 to 10. The file total stayed at 169.
-
-Each pair includes cyclomatic and cognitive changes, source locations and matching evidence. Use `--function NAME` on the saved report to follow a candidate across a move or rename. Measurement covers changed files by default. Add `--all-files` to the first command to include untouched files at every transition.
-
-The [function evolution guide](https://github.com/AliSajedifar/metrolith/blob/main/docs/FUNCTION_EVOLUTION.md) includes a six-commit example, explains matching limits and shows how to analyze the CSV.
-
-## Would a different metric change the review list?
-
-Use `metrolith sensitivity` to rank the same functions by cyclomatic complexity, cognitive complexity and
-other measurements. Start with a snapshot or reuse the Git history saved above.
-
-```console
-metrolith sensitivity . --metrics cc,cognitive,nesting --top-k 3,5,10 --workspace "../sensitivity-results"
-metrolith sensitivity --from-json "../evolution-results/history.json" --format html --output "../sensitivity-results/priorities.html"
-```
-
-In [one Black commit](https://github.com/AliSajedifar/metrolith/blob/main/docs/METRIC_SENSITIVITY.md#reproduce-a-change-in-black),
-the two complexity measures select the same three functions at K = 3. At K = 5
-one function changes. Open **Increases** to see a different decision. One
-method fell from 37 to 35 in cyclomatic complexity and rose from 40 to 43 in
-cognitive complexity.
-
-The [metric sensitivity guide](https://github.com/AliSajedifar/metrolith/blob/main/docs/METRIC_SENSITIVITY.md) includes a
-two-commit example, exact tie bounds and reproducible JSON and CSV exports.
-
-## Which review list would have found more later edits?
-
-In a fresh directory, create 13 local commits and compare review lists at three points in time.
+**3. Run a historical experiment.** Stay in the same directory. The generator creates 13 local commits in a new `store` directory. The example runs offline.
 
 ```console
 python -m examples.backtest_demo store
@@ -148,50 +74,72 @@ metrolith backtest store --lookback 3 --horizon 3 --budgets 1,3,20%,50% --format
 metrolith backtest --from-json backtest.json --format html --output backtest.html
 ```
 
-Open `backtest.html` and switch from **Top 1** to **20% NLOC**.
-In this example cognitive complexity leads when the list is limited to one
-function. The number of prior edits leads under the code volume limit.
-Inspect `quote` for an edit that a later commit reverted and `legacy_limit`
-for an outcome that could no longer be observed.
+Open `backtest.html` in a browser. Compare **Top 1** with **20% NLOC** (a fifth of the eligible code lines). The highest-ranked function by cognitive complexity, `quote`, changes in every window but exceeds that code budget on its own. The study is deliberately `partial` because `legacy_limit` disappears before its outcome is known.
 
-The [budget-aware temporal backtesting guide](https://github.com/AliSajedifar/metrolith/blob/main/docs/TEMPORAL_BACKTESTING.md)
-shows how to [reproduce the comparison on Black, Flask and Requests](https://github.com/AliSajedifar/metrolith/blob/main/docs/TEMPORAL_BACKTESTING.md#reproduce-the-comparison-on-real-history)
-and inspect Metrolith's own history. A hit means a later edit to a selected
-function body.
+[Try all four examples](https://github.com/AliSajedifar/metrolith/blob/main/examples/README.md) or [connect the four analyses in one seven-commit study](https://github.com/AliSajedifar/metrolith/blob/main/docs/RESEARCH_WORKFLOW.md). For an existing checkout, a downloaded source archive or a shell that picks up the wrong Python, see [installation help](https://github.com/AliSajedifar/metrolith/blob/main/docs/USAGE.md#advanced-installation).
 
-## Where did the decisions go?
+## Analyze your own project
 
-An extracted helper can make a caller look simpler while leaving every
-condition in the system. The command `metrolith lineage` follows
-explicit Python Extract Method and Inline Method mappings across Git commits.
-It shows which predicates have unique matches, which repeat, and how the
-review list changes when a group must be inspected in full.
-
-In a fresh directory, generate the repository and a reviewed event file.
+In the same shell, change to your project's root. Keep the output workspace and virtual environment outside that tree.
 
 ```console
-python -m examples.lineage_demo shop-study
-metrolith lineage shop-study/shop --base HEAD~6 --events shop-study/events.json --horizon 2 --budgets 1,3,50% --format json --output lineage.json
-metrolith lineage --from-json lineage.json --format html --output lineage.html
+metrolith analyze . --workspace "../metrolith-results"
 ```
 
-Open `lineage.html`. The two callers share `shipping`, so the group counts
-its cost once. Only that helper changes over the next two commits.
-The [complexity redistribution guide](https://github.com/AliSajedifar/metrolith/blob/main/docs/COMPLEXITY_REDISTRIBUTION.md)
-also reproduces a real extraction in Texar where the caller's CC fell from
-8 to 3 while all seven decision and Boolean increments persisted.
+A **Run** is the printed directory containing the evidence for one analysis. Replace `RUN` with that path, including any spaces inside the quotes.
 
-## Choose your next path
+```console
+metrolith report "RUN"
+metrolith explain "RUN"
+metrolith validate "RUN"
+```
 
-- **Using Metrolith:** [Documentation map](https://github.com/AliSajedifar/metrolith/blob/main/docs/README.md), [Usage and full command reference](https://github.com/AliSajedifar/metrolith/blob/main/docs/USAGE.md), [Examples](https://github.com/AliSajedifar/metrolith/blob/main/examples/README.md).
-- **Understanding evidence:** [Architecture](https://github.com/AliSajedifar/metrolith/blob/main/docs/ARCHITECTURE.md), [recorded walkthrough](https://github.com/AliSajedifar/metrolith/blob/main/docs/RECORDED_WALKTHROUGH.md), [reproducibility](https://github.com/AliSajedifar/metrolith/blob/main/docs/REPRODUCIBILITY.md).
-- **Contributing:** [Development](https://github.com/AliSajedifar/metrolith/blob/main/docs/DEVELOPMENT.md) preserves the hash-locked source setup. Build & smoke checks Ubuntu packaging, the local example and the four installed research commands.
-- **Maintaining releases:** [Publication record and procedure](https://github.com/AliSajedifar/metrolith/blob/main/docs/PYPI_PUBLISHING.md). Deliberate full qualification uses `tools/release_verify.py` and `requirements/release-verification.lock`.
+Open `RUN/report.html`. Check scope and coverage with `explain` and file consistency with `validate`. A measured zero and an unavailable metric have different meanings. [Choose a source state](https://github.com/AliSajedifar/metrolith/blob/main/docs/USAGE.md#select-the-source-state) to distinguish a working tree from a committed revision.
+
+The [optional investigations](https://github.com/AliSajedifar/metrolith/blob/main/docs/USAGE.md#optional-investigations) cover duplication, revision differences, changed lines and hotspots. You can also evaluate [your own policy and baseline](https://github.com/AliSajedifar/metrolith/blob/main/docs/USAGE.md#author-and-evaluate-policy). Local PASS does not establish protected organizational approval.
+
+The hosted Story/Explorer is a separate companion to the CLI's offline HTML report. See the [website guide](https://metrolith.dev/guide) for server-side processing.
+
+## Does the review budget change the result?
+
+In an [exploratory comparison on three projects](https://github.com/AliSajedifar/metrolith/blob/main/docs/TEMPORAL_BACKTESTING.md#reproduce-the-comparison-on-real-history), the observed lead switched with the budget. The last two columns show the mean difference in hits per cutoff, **cognitive complexity minus prior edits**. A positive gap favors cognitive complexity.
+
+| Project | Eligible function observations | Review 10 functions | Review up to 20% of code lines |
+|---|---:|---:|---:|
+| Black | 1,863 | +1.57 | −1.69 |
+| Flask | 1,726 | +0.10 | −3.08 |
+| Requests | 1,264 | +0.10 | −1.17 |
+
+A hit means a selected function's normalized body changed in the next 50 first-parent commits. Each project contributed six cutoffs. The same function can appear more than once.
+
+**How certain is the lead?** In Flask, 45 outcomes were unknown. The Top 10 gap could range from −0.21 to +0.26, so either ranking could lead. These figures describe later edits and cannot establish defect risk or a universally better metric.
+
+Two more cases show why the unit of analysis matters.
+
+- In [Black](https://github.com/AliSajedifar/metrolith/blob/main/docs/METRIC_SENSITIVITY.md#reproduce-a-change-in-black), the same method fell from 37 to 35 in CC and rose from 40 to 43 in cognitive complexity.
+- In [Texar](https://github.com/AliSajedifar/metrolith/blob/main/docs/COMPLEXITY_REDISTRIBUTION.md#reproduce-the-texar-extraction), a caller's CC fell from 8 to 3. All seven decision and Boolean increments persisted across the caller and extracted helper.
+
+## Quickstart from PyPI
+
+For the published CLI and bundled tutorial, use a separate, active CPython 3.13 environment. Git is required for analysis in 4.0.x.
+
+```console
+git --version
+python -m pip install metrolith
+metrolith --version
+metrolith example run --local
+```
+
+To pin the CLI to 4.0.1, use `python -m pip install "metrolith==4.0.1"`. Version 4.1.0 reads 1.12 Runs from 4.0.x and writes [Artifact Schema 1.13.0](https://github.com/AliSajedifar/metrolith/blob/main/docs/ARTIFACT_CONTRACTS_V35.md#reading-current-csv-tables).
+
+## Documentation and citation
+
+- [Documentation map](https://github.com/AliSajedifar/metrolith/blob/main/docs/README.md) · [Architecture](https://github.com/AliSajedifar/metrolith/blob/main/docs/ARCHITECTURE.md) · [Reproducibility](https://github.com/AliSajedifar/metrolith/blob/main/docs/REPRODUCIBILITY.md)
+- [Development](https://github.com/AliSajedifar/metrolith/blob/main/docs/DEVELOPMENT.md) explains the locked setup in `requirements/release-verification.lock` and full verification with `tools/release_verify.py`.
+- [Publication history](https://github.com/AliSajedifar/metrolith/blob/main/docs/PYPI_PUBLISHING.md) · [Changelog](https://github.com/AliSajedifar/metrolith/blob/main/CHANGELOG.md) · [Report an issue](https://github.com/AliSajedifar/metrolith/issues)
 
 The deprecated `archlens`/`arch-bench` commands and frozen ArchLens format identifiers remain compatibility contracts.
 
-## License, citation and contact
+When citing Metrolith, use the [software citation](https://github.com/AliSajedifar/metrolith/blob/main/CITATION.cff) and include the exact revision used. For the clone above, run `git -C metrolith-src rev-parse HEAD`.
 
-[Apache-2.0](https://github.com/AliSajedifar/metrolith/blob/main/LICENSE) · [Software citation](https://github.com/AliSajedifar/metrolith/blob/main/CITATION.cff) · [Issues](https://github.com/AliSajedifar/metrolith/issues)
-
-Maintainer: **Ali Sajedifar** — `its.alisajedifar@gmail.com`.
+**Ali Sajedifar** · [Apache-2.0](https://github.com/AliSajedifar/metrolith/blob/main/LICENSE) · `its.alisajedifar@gmail.com`

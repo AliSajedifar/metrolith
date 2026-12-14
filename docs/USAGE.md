@@ -1,43 +1,79 @@
 # Using Metrolith locally
 
+[Install](../README.md#run-the-410-examples) · [Choose the source](#select-the-source-state) · [Investigate a change](#optional-investigations) · [Run a study](RESEARCH_WORKFLOW.md) · [Command reference](#commands)
+
 ## First successful analysis
 
-Follow the [4.1.0 installation steps](../README.md#run-the-410-examples) for
-all commands on this page. The [PyPI quickstart](../README.md#quickstart-from-pypi)
-installs the current public version. Check `metrolith --version` before you begin.
-Use CPython `>=3.13,<3.14` (3.13.9 verified on Windows and non-root Ubuntu)
-in a fresh environment outside the source. Metrolith 4.0.x needs Git on PATH
-for all analysis. Metrolith 4.1.0 can analyze a plain
-directory and run the local tutorial without Git. Installation downloads
-dependencies. The installed local tutorial needs no network afterward.
+This guide covers [Metrolith 4.1.0](../README.md#run-the-410-examples).
+Use CPython 3.13 (`>=3.13,<3.14`, tested on 3.13.9). In the same shell you
+used for installation, start with the packaged Python and JavaScript sample.
 
-1. Run `metrolith doctor --format text`, then `metrolith example run --local`.
-   In 4.1.0, `doctor` reports a missing Git installation as an optional capability.
-   Worktrees, committed revisions, history and remote acquisition still need Git.
-2. Open `summary.md` in the printed Run directory. The tiny Python/JavaScript
-   sample records 22 code lines, 2 source files, 0 classes/structs and 4
-   methods/functions. Inspect each metric's status as well as its value.
-3. Replace `RUN` with that directory: `metrolith report "RUN"` creates
-   `RUN/report.html`; open it in your browser. `metrolith explain "RUN"` describes
-   scope and availability. `metrolith validate "RUN"` checks the recorded bundle,
-   not a new analysis or proof of authenticity.
-4. Change to your project's directory and run
-   `metrolith analyze . --workspace "../metrolith-results"`, selecting a workspace
-   outside the source. Read the new printed Run path; do not reuse the example's.
+```console
+metrolith --version
+metrolith doctor --format text
+metrolith example run --local
+```
 
-A **Run** is one analysis's directory of evidence. Its HTML report is derived.
-The separately hosted [Story/Explorer](https://metrolith.dev/demo) is not installed
-by the package; see the [recorded walkthrough](RECORDED_WALKTHROUGH.md).
+The last command prints the path to `summary.md`. Expect **22 code lines,
+2 source files, 0 classes/structs and 4 methods/functions**. Copy the
+suggested `metrolith report` command and open `report.html` beside that summary.
+The [recorded Story/Explorer](RECORDED_WALKTHROUGH.md) runs separately on the website.
+
+Now change to your project's directory and analyze it. Choose a sibling
+workspace outside the source.
+
+```console
+metrolith analyze . --workspace "../metrolith-results"
+```
+
+A **Run** is the evidence directory from one analysis. Use the new
+`Run directory` line for your project. Replace `RUN` in the commands
+below with that directory, keeping the quotes.
+
+```console
+metrolith report "RUN"
+metrolith explain "RUN"
+metrolith validate "RUN"
+```
+
+`report` creates an offline HTML view. `explain` describes scope and
+availability. `validate` checks consistency within the saved bundle.
+Validating a Run neither remeasures the source nor proves its authenticity.
+Keep the evidence with the report. To study how a function changed across
+commits, continue with the [research walkthrough](RESEARCH_WORKFLOW.md).
 
 ## Advanced installation
 
-For editable source work or fully locked environments, use [Development](DEVELOPMENT.md).
-Do not point an end-user index install at a source-root lockfile. For an identified
-local wheel, create the same fresh venv as the README, then replace the index
-installation command with `python -m pip install "WHEEL"` using that venv's
-Python and the exact file path. Dependencies may still require network access.
-The wheel installs the beginner example; the full docs tree is in source/sdist
-and on GitHub. No global Twine or global PowerShell policy change is required.
+Choose a fresh environment as in the [installation steps](../README.md#run-the-410-examples).
+Installation may download dependencies. The installed local tutorial runs offline.
+
+| What you have | What to run |
+|---|---|
+| An existing 4.1.0 checkout or unpacked source archive | From the directory containing `pyproject.toml`, run `python -m pip install .`. Then leave that directory to use the installed package. |
+| A verified local wheel | Run `python -m pip install "WHEEL"` with the actual wheel path. The full guides are in the source archive and on GitHub. |
+| A published version from the package index | Use the [PyPI quickstart](../README.md#quickstart-from-pypi). The 4.0.x packages require Git for all analysis. |
+| A contributor checkout or a fully locked build | Follow the [development setup](DEVELOPMENT.md#reproducible-source-setup). |
+
+### Troubleshoot a first run
+
+- **Command missing or wrong version.** Run `python --version` and
+  `python -m pip show metrolith`. Compare the installation location with
+  `(Get-Command metrolith).Source` in PowerShell or `command -v metrolith` in
+  a POSIX shell. In a new shell, repeat the PATH or activation line from
+  the directory containing `.venv`. Use the
+  4.1.0 source if `--version` prints 4.0.x and you need a research command.
+- **No Git.** In 4.1.0 a plain directory and the bundled local project work
+  without Git. Install Git on PATH for worktrees, committed revisions,
+  history, the research generators and remote acquisition. Check `git --version`.
+- **A demo directory or output file already exists.** Use a fresh directory
+  or choose new names. To reopen a saved study, use `--from-json` and a
+  new output filename. The generator needs to run only once.
+- **A result says `partial`.** Inspect the reasons and counts before
+  interpreting it. The [backtest demo](TEMPORAL_BACKTESTING.md#try-three-decisions-in-a-small-store)
+  deliberately includes a function whose outcome is unknown.
+- **A Git range fails.** Check `git rev-parse --is-shallow-repository` and
+  `git log --first-parent --oneline` in the target repository. Use a range
+  for which the required commits, trees and blobs are present.
 
 ## Command-specific refusal
 
@@ -157,11 +193,11 @@ separate from Run integrity: a valid completed Run can fail your threshold.
 
 ## Optional investigations
 
-Recipes A through C were tested with production-PyPI **4.0.0** on Windows
-PowerShell and non-root Ubuntu, both with CPython 3.13.9. Use the configured
-environment from the quickstart (`python` and `metrolith` on PATH), Git, and a
-fresh empty working directory outside your own repository. Stop on failed setup
-commands. All paths below are literal except the explicitly marked Run placeholders.
+Use the 4.1.0 environment from the quickstart with `python`, `metrolith` and Git
+on PATH. Start in an empty working directory outside your own repository.
+Recipes A through D and the metric comparison share a tiny input. Recipe C
+also uses the head Run from B. The backtest and refactoring examples create
+their own histories. Stop if a setup command fails.
 
 ### Shared input: a disposable two-revision repository
 
@@ -345,20 +381,22 @@ of each comparison. Offline replay verifies the stored evidence before reranking
 
 ## Backtest rankings under review budgets
 
-Use [Metrolith 4.1.0](../README.md#run-the-410-examples).
-The following example needs at least 20 first-parent transitions in a local
-Git repository. It ranks functions using the preceding ten transitions and
-counts subsequent body edits over the next ten.
+The two commits in `recipe-source` are too few for a lookback plus a
+follow-up window. Generate a separate 13-commit store in a new directory.
+At each of three cutoffs, rank functions using the preceding three
+transitions and count body edits over the next three.
 
 ```console
-metrolith backtest recipe-source --lookback 10 --horizon 10 --budgets 5,20% --format json --output backtest.json
+python -m examples.backtest_demo store
+metrolith backtest store --lookback 3 --horizon 3 --budgets 1,3,20%,50% --format json --output backtest.json
 metrolith backtest --from-json backtest.json --format html --output review.html
 metrolith backtest --from-json backtest.json --format pairs-csv --output comparisons.csv
 ```
 
-The [temporal backtesting guide](TEMPORAL_BACKTESTING.md) includes a
-local example, the cost formulas and a protocol for comparing rankings
-when some functions disappear before the end of follow-up.
+Open `review.html` and switch from **Top 1** to **20% NLOC**.
+There are 32 eligible observations and one unknown outcome.
+The [temporal backtesting guide](TEMPORAL_BACKTESTING.md) explains the
+cost formulas and how to compare rankings when a function disappears.
 
 ## Trace complexity through an extraction or inline operation
 

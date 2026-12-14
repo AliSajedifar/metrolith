@@ -11,16 +11,11 @@ through later commits. A **hit** means that a selected function had at least
 one observed change to its normalized body. A function contributes at most one
 hit per cutoff.
 
-Use [Metrolith 4.1.0](../README.md#run-the-410-examples) with CPython 3.13 and Git on PATH. Work in a
-scratch directory for the examples. Git measurement needs only local objects.
-Saved JSON can be reopened without Git or a source checkout.
+[Local experiment](#try-three-decisions-in-a-small-store) · [Real projects](#reproduce-the-comparison-on-real-history) · [Window design](#window-boundaries) · [Budgets](#set-a-review-budget) · [Replay](#save-inspect-and-replay)
 
-For a review triggered by a known extraction or inline operation, see
-[complexity redistribution](COMPLEXITY_REDISTRIBUTION.md). Lineage can
-verify this command's history against the original Git objects, bind
-predicate sites and compare individual review with a paid group review.
-Its cutoffs come from event commits and its realized lists use a single
-seeded order. The tie estimators below belong to Backtest.
+Use [Metrolith 4.1.0](../README.md#run-the-410-examples) with CPython 3.13 and
+Git on PATH. Work in a fresh directory. Measurement uses local objects.
+Saved JSON can be reopened without Git or a source checkout.
 
 ## Try three decisions in a small store
 
@@ -69,11 +64,20 @@ metrolith backtest --from-json backtest.json --unit days --stride 3 --format mar
 
 ## Reproduce the comparison on real history
 
-The following examples use full local clones named `black`, `flask` and
-`requests`. Run from their parent directory with the development package
-installed. Each command selects the last 350 first-parent transitions at
-the indicated tag and includes both historical package roots. Compare the
-resolved head with the pinned commit linked below.
+Use local clones named `black`, `flask` and `requests`. To acquire the
+relevant histories, run the following network step from a fresh directory.
+Skip it for projects you already have locally. You can run one project at a time.
+
+```console
+git clone --no-checkout --single-branch --branch 24.4.2 https://github.com/psf/black.git black
+git clone --no-checkout --single-branch --branch 3.0.3 https://github.com/pallets/flask.git flask
+git clone --no-checkout --single-branch --branch v2.32.3 https://github.com/psf/requests.git requests
+```
+
+Stay in the parent directory. Each analysis reads the last 350 first-parent
+transitions at the indicated tag and includes both historical package roots.
+Compare the resolved head with the pinned commit linked below. The defaults
+use a 50-transition lookback, horizon and stride. No project build is needed.
 
 ```console
 metrolith backtest black --head 24.4.2 --include black --include src/black --format json --output black.json
@@ -84,8 +88,8 @@ metrolith backtest --from-json flask.json --format pairs-csv --output flask-pair
 metrolith backtest --from-json requests.json --follow-matching symbol --format observations-csv --output requests-symbols.csv
 ```
 
-With CPython 3.13.9, the pinned dependencies and default settings, each
-project supplies six nonempty windows. The following table compares
+With Metrolith 4.1.0, CPython 3.13.9, the pinned dependencies and default
+settings, each project supplies six nonempty windows. The following table compares
 **mean observed hits for cognitive complexity minus prior edits**.
 Positive values favor cognitive complexity. Counts refer to function-cutoff
 observations. The last column uses 512 shared draws with seed zero.
@@ -95,6 +99,13 @@ observations. The last column uses 512 shared draws with seed zero.
 | [Black](https://github.com/psf/black/commit/3702ba224ecffbcec30af640c149f231d90aebdb) | 1,863 | 166 | 14 | +1.57 | −1.69 |
 | [Flask](https://github.com/pallets/flask/commit/c12a5d874c5a014495eb2db8a73f40037bc813ac) | 1,726 | 218 | 45 | +0.10 | −3.08 |
 | [Requests](https://github.com/psf/requests/commit/0e322af87745eff34caffe4df68456ebc20d9068) | 1,264 | 82 | 0 | +0.10 | −1.17 |
+
+**Check the uncertainty in Flask.** In `flask-pairs.csv`, filter to
+`scope=mean`, `left=cognitive` and `right=past-edits`. At `budget=Top 10`
+the estimated gap is +0.10. The `low` and `high` columns span −0.21 to
++0.26 as unknown outcomes vary. Either method could lead. For `20% NLOC`
+the range is −3.92 to −2.77. Both ends favor prior edits. These bounds
+address missing outcomes and do not measure sampling error across projects.
 
 Across 18 cutoffs the two ten-function lists contain about 773 and 366 NLOC
 respectively. Under a 20% NLOC cap they use about 936 and 932 NLOC and reach
@@ -364,6 +375,13 @@ The Monte Carlo errors describe tie sampling alone. Neither quantity
 estimates generalization across projects.
 
 ## Save, inspect and replay
+
+The [research walkthrough](RESEARCH_WORKFLOW.md) connects a complete
+history to a backtest and a refactoring study. For reviews triggered by
+an extraction or inline operation, [Lineage](COMPLEXITY_REDISTRIBUTION.md#reuse-existing-metrolith-history)
+checks the supplied history against local Git objects and compares single
+function and whole-group costs. It uses event cutoffs and a seeded order.
+The tie estimators above apply to Backtest.
 
 ```console
 metrolith backtest --from-json backtest.json --format observations-csv --output observations.csv

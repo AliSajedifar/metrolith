@@ -1,33 +1,26 @@
 # Metric sensitivity
 
-Would a different metric put different functions on the review list? Would
-a change flagged as an increase by one metric be a decrease by another?
+Would another metric put different functions on the review list? In
+[one Black commit](#reproduce-a-change-in-black), the same method fell from
+37 to 35 in cyclomatic complexity and rose from 40 to 43 in cognitive
+complexity. The two rankings still agreed on the top three functions.
 
-`metrolith sensitivity` answers both questions on the **same observations**.
+`metrolith sensitivity` compares metrics on the **same observations**.
 A snapshot supports rankings and threshold decisions. A Git comparison also
 supports change rankings, direction counts and threshold crossings. Each
 result can be saved as JSON, inspected in a self-contained HTML report and
 exported as two complementary CSV tables.
 
+[Local experiment](#try-a-six-function-experiment) · [Choose inputs](#choose-a-population) · [Review budgets](#review-budgets) · [Thresholds](#thresholds-and-directions) · [Exports](#export-and-verify)
+
 Use [Metrolith 4.1.0](../README.md#run-the-410-examples) with CPython 3.13.
-The 4.0.x releases predate this command. No extra runtime dependencies, web service
-or API keys are needed. Source examples use local paths. Git comparisons
-require Git on PATH and locally available revisions.
-
-[Lineage](COMPLEXITY_REDISTRIBUTION.md) extends the Top K comparison to
-callers and helpers. It reports exact joint membership probabilities,
-including two checks that hold competing scores fixed. A historical
-Sensitivity document can anchor the first measurement with local Git and
-an explicit event file.
-
-Use [temporal backtesting](TEMPORAL_BACKTESTING.md) to compare later body
-edits under the same review budget. It accepts a saved sensitivity study
-containing full first-parent, all-files Evolution evidence with body
-fingerprints.
+Git comparisons require Git on PATH and locally available revisions.
+The [research walkthrough](RESEARCH_WORKFLOW.md) shows how to reuse a
+history for ranking, backtesting and refactoring analysis.
 
 ## Try a six-function experiment
 
-From a scratch directory with the development package installed, run the
+From a new directory outside the source tree, run the installed
 [example generator](../examples/sensitivity_demo.py). It creates two commits
 in a new repository and refuses to replace an existing directory.
 
@@ -134,21 +127,30 @@ drawing conclusions about a refactoring. To change the matching strategy, Git
 range or file scope, produce new evolution evidence. Offline replay can change
 metrics, budgets, grouping and thresholds without touching Git or running parsers.
 
+To compare later edits under a fixed budget, pass the saved study to
+[Backtest](TEMPORAL_BACKTESTING.md#replay-existing-evidence). The study must
+contain a full first-parent, all-files history with body fingerprints.
+[Lineage](COMPLEXITY_REDISTRIBUTION.md#reuse-existing-metrolith-history) can
+also use that history with local Git objects and an event file to estimate
+joint Top K membership for callers and helpers.
+
 ## Reproduce a change in Black
 
 The [Black change](https://github.com/psf/black/commit/17f7f297efd29a9b4187af8420e88ca156c1d221)
 is a real example where rank agreement and agreement about change tell
-different stories. Use a local clone of `psf/black` containing both commits.
-Replace `PATH_TO_BLACK` with its path. No checkout of either revision is needed.
+different stories. Use the `black` clone from the
+[backtest replication](TEMPORAL_BACKTESTING.md#reproduce-the-comparison-on-real-history)
+or any local clone of `psf/black` containing both commits. Run from its
+parent directory. No checkout of either revision is needed.
 
 ```console
-metrolith sensitivity PATH_TO_BLACK --base f7d552d9b7bd33f43edd0867757c27b1aa36c651 --head 17f7f297efd29a9b4187af8420e88ca156c1d221 --workspace study-results --metrics cc,cognitive,cc-no-boolean,nesting,nloc --top-k 1,3,5,10,20 --format json --output study-results/black.json
+metrolith sensitivity black --base f7d552d9b7bd33f43edd0867757c27b1aa36c651 --head 17f7f297efd29a9b4187af8420e88ca156c1d221 --workspace study-results --metrics cc,cognitive,cc-no-boolean,nesting,nloc --top-k 1,3,5,10,20 --format json --output study-results/black.json
 metrolith sensitivity --from-json study-results/black.json --format html --output study-results/black.html
 metrolith sensitivity --from-json study-results/black.json --metrics cc,cognitive --function EmptyLineTracker._maybe_empty_lines --top-k 5
 ```
 
-With the default changed-file scope and exact matching, the development
-version measured 42 pairs. For cyclomatic versus cognitive complexity,
+With the default changed-file scope and exact matching, Metrolith 4.1.0
+measured 42 pairs. For cyclomatic versus cognitive complexity,
 39 pairs were flat on both measures, two decreased on both and one moved
 in opposite directions. Level Spearman ρ was 0.94374778. Signed-change
 Spearman ρ was 0.33360423. The 39 double zeros are important context.

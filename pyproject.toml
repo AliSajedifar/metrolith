@@ -7,7 +7,7 @@ name = "metrolith"
 version = "4.1.0"
 authors = [{name = "Ali Sajedifar", email = "its.alisajedifar@gmail.com"}]
 maintainers = [{name = "Ali Sajedifar", email = "its.alisajedifar@gmail.com"}]
-description = "Evidence-first multi-language static analysis and engineering governance"
+description = "Local static analysis, function complexity tracking and review budget backtesting across Git history"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
