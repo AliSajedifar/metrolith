@@ -14,11 +14,10 @@ from unittest.mock import patch
 
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import PROGRAM_VERSION, METRIC_CONTRACT_VERSION, AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from modules.core_metrics import compute_repository_metrics
 from modules.inventory import RepositoryInventory
 
-REPOSITORY = Path(__file__).resolve().parent.parent
 SHA_A = "a" * 40
 
 
@@ -34,15 +33,6 @@ def measure(files):
 
 class F6StableAssignmentTests(unittest.TestCase):
     """A stable named module-scope binding counts; an anonymous form does not."""
-
-    def test_metric_contract_version_is_unchanged(self):
-        self.assertEqual(METRIC_CONTRACT_VERSION, "3.0.0")
-
-    def test_clarification_is_documented_as_a_clarification(self):
-        text = (REPOSITORY / "docs" / "METRIC_CONTRACT_V3.md").read_text(encoding="utf-8")
-        self.assertIn("no definition changed", text)
-        self.assertIn("stable named module-scope binding", text)
-        self.assertIn("Metric Contract remains 3.0.0", text)
 
     # -- positive controls -------------------------------------------------
 

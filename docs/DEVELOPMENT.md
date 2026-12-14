@@ -228,12 +228,14 @@ Keep timing measurements out of correctness assertions. See the
 [Build & smoke](../.github/workflows/package-smoke.yml) is a secretless Ubuntu
 24.04 / CPython 3.13.9 job: standalone sdist and wheel build, strict Twine,
 `tests/test_release_documentation.py`, `tests/test_pypi_preparation.py`,
-`tests/test_pypi_patch_release.py` and the README, link, branding and
-reproduction checks listed in `check_release_surface`, then an
+`tests/test_pypi_patch_release.py` and the CLI identity and trust checks
+listed in `check_release_surface`, then an
 isolated wheel installation, pip check, version/help/doctor and one packaged
 local example with report/explain/validate. It exercises the four installed
 research commands on a bundled local repository and reopens each JSON file
-as HTML. It has a 20-minute timeout and read-only
+as HTML. The documentation checks resolve local links, compare the command
+table with the parser and parse distinct CLI examples without executing
+Markdown. The workflow has a 20-minute timeout and read-only
 repository permissions. It uploads nothing and has no publishing privileges.
 Normal branch pushes and pull requests run it; manual dispatch supports a bounded
 check after a `[skip ci]` documentation commit. Its main-branch badge follows

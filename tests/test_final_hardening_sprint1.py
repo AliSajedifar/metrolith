@@ -387,14 +387,14 @@ class SeverityDecisionTests(unittest.TestCase):
         )
 
 
-class CliAndDocumentationTests(unittest.TestCase):
+class CliSelectorTests(unittest.TestCase):
     def test_run_accepts_only_the_two_exact_supported_selectors(self):
         parser = pipeline.build_cli()
         for selector in ("metrics", "all"):
             args = parser.parse_args(
                 ["run", selector, "--input", "repositories.csv"]
             )
-            self.assertEqual(args.step, selector)
+            self.assertEqual((args.command, args.step), ("run", selector))
 
     def test_each_legacy_selector_has_an_explicit_migration_error(self):
         for selector in sorted(pipeline._LEGACY_RUN_STEPS):
@@ -407,18 +407,6 @@ class CliAndDocumentationTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 2)
             self.assertIn("legacy stage selector", stderr.getvalue())
             self.assertIn("migrate to 'metrics' or 'all'", stderr.getvalue())
-
-    def test_readme_uses_the_positional_metrics_command_shape(self):
-        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("docs/USAGE.md", readme)
-        self.assertIn("metrolith analyze .", readme)
-        self.assertNotIn("metrolith run --step metrics", readme)
-        # The detailed batch command is now documented by its parser help.
-        import pipeline
-        args = pipeline.build_cli().parse_args(["run", "metrics", "--input", "repositories.csv"])
-        self.assertEqual(args.command, "run")
 
 
 if __name__ == "__main__":  # pragma: no cover

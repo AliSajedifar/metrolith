@@ -2,13 +2,10 @@ from __future__ import annotations
 
 import argparse
 import ast
-import io
 import unittest
-from contextlib import redirect_stdout
 from pathlib import Path
 
 from modules import backtest, changed_code, evolution, hotspots, lineage, sensitivity
-from modules.config import PROGRAM_VERSION
 from modules.duplication import output as duplication_output
 from modules.policy.document_v2 import POLICY_DOCUMENT_V2_FORMAT_VERSION
 from modules.standalone_contracts import (
@@ -233,13 +230,6 @@ class FinalCliSurfaceTests(unittest.TestCase):
             for code in codes:
                 self.assertIn(f"{code} =", description, (name, code, description))
 
-    def test_root_version_uses_the_program_authority(self):
-        stdout = io.StringIO()
-        with self.assertRaises(SystemExit) as raised, redirect_stdout(stdout):
-            build_cli().parse_args(["--version"])
-        self.assertEqual(raised.exception.code, 0)
-        self.assertEqual(stdout.getvalue(), f"Metrolith {PROGRAM_VERSION}\n")
-
     def test_policy_metrics_listing_uses_the_policy_v2_authority(self):
         from modules.cli.check_command import render_metric_listing
 
@@ -247,30 +237,6 @@ class FinalCliSurfaceTests(unittest.TestCase):
             render_metric_listing()["policy_document_format_version"],
             POLICY_DOCUMENT_V2_FORMAT_VERSION,
         )
-
-    def test_readme_links_to_reference_covering_the_audited_commands(self):
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        usage = (ROOT / "docs/USAGE.md").read_text(encoding="utf-8")
-        self.assertIn("docs/USAGE.md", readme)
-        for name in self.EXIT_CODES:
-            self.assertIn(f"| `metrolith {name}` |", usage)
-
-    def test_public_reproducibility_claims_keep_the_three_boundaries(self):
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        reproducibility = (ROOT / "docs" / "REPRODUCIBILITY.md").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn("docs/REPRODUCIBILITY.md", readme)
-        self.assertIn("Measurement-semantic", reproducibility)
-        self.assertIn("Environment equivalence", " ".join(reproducibility.split()))
-        self.assertGreaterEqual(reproducibility.lower().count("byte-identical only"), 3)
-        self.assertIn("Semantic equivalence does not imply byte identity", reproducibility)
-        self.assertIn(
-            "Environment reproducibility does not imply measurement equivalence",
-            reproducibility,
-        )
-        self.assertIn("Standalone output contracts", reproducibility)
-
 
 
 if __name__ == "__main__":

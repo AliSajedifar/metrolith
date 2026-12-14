@@ -1,9 +1,6 @@
 """G1-A: the frozen Cognitive Complexity rule table and its micro-corpus.
 
-**These tests check the corpus itself, not ArchLens.** They were written at
-G1-A, when no production implementation existed; G1-B added computation and
-G1-C added persistence, so the one scope guard they carry has moved with the
-gate while everything else here is unchanged. Three things are checked:
+These checks use the frozen rule table and the hand-authored corpus.
 
 1. **The arithmetic closes.** Every callable's listed contributions sum to its
    stated total under the frozen table's own formula. A corpus whose expected
@@ -91,45 +88,10 @@ def declared_rules() -> set[str]:
 
 
 class RuleTableTests(unittest.TestCase):
-    def test_the_table_declares_the_rules_the_matrix_uses(self):
-        matrix_rules = set()
-        for rules in applicability().values():
-            matrix_rules |= rules
-        self.assertTrue(matrix_rules)
-        self.assertEqual(matrix_rules - declared_rules(), set())
-
-    def test_every_declared_rule_is_applicable_somewhere(self):
-        applicable = set()
-        for rules in applicability().values():
-            applicable |= rules
-        orphans = declared_rules() - applicable
-        self.assertEqual(
-            orphans, set(), f"declared but applicable to no language: {orphans}"
-        )
-
-    def test_the_table_is_not_a_contract_document(self):
-        """G1-A freezes rules. It does not create Complexity Contract 2.0.0."""
-        text = RULE_TABLE.read_text(encoding="utf-8")
-        self.assertIn("NOT a contract document", text)
-        self.assertNotIn("COMPLEXITY_CONTRACT_V2", text)
-
-    def test_the_gate_boundary_as_it_stands_after_g1_c(self):
-        """This guard has moved twice, deliberately.
-
-        Through G1-A no production module could mention cognitive complexity;
-        G1-B authorized computation; G1-C authorized persistence, Complexity
-        Contract 2.0.0 and Artifact Schema 1.10.0. What it pins now is the line
-        that still holds -- the value is measured and stored, and nothing yet
-        reports, diffs or scores it.
-        """
-        from modules.callable_ledger import AGGREGATE_FIELDS, CALLABLE_COLUMNS
-        from modules.callable_analysis.model import CallableRecord
-
-        self.assertIn("cognitive_complexity", CallableRecord.__dataclass_fields__)
-        self.assertIn("cognitive_complexity", CALLABLE_COLUMNS)
-        self.assertEqual(
-            [name for name in AGGREGATE_FIELDS if "cognitive" in name], []
-        )
+    def test_declared_rules_match_the_applicability_matrix(self):
+        applicable = set().union(*applicability().values())
+        self.assertTrue(applicable)
+        self.assertEqual(applicable, declared_rules())
 
 
 class CorpusArithmeticTests(unittest.TestCase):

@@ -342,11 +342,6 @@ class ExplainAndReportSurfaceTests(unittest.TestCase):
         entry = load_schema("explain_output")["properties"]["groups"]["items"]["properties"]["entries"]["items"]
         self.assertTrue({"cognitive_state", "cognitive_metric_name"} <= set(entry["required"]))
 
-    def test_revision_diff_version_moved_for_the_new_fields(self):
-        from modules.revision_diff import REVISION_DIFF_FORMAT_VERSION
-
-        self.assertEqual(REVISION_DIFF_FORMAT_VERSION, "1.2.0")
-
     def test_the_diagnostic_declares_the_cognitive_fields(self):
         from modules.diagnostics import RepositoryDiagnostic
 

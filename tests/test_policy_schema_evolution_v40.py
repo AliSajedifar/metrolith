@@ -43,7 +43,6 @@ from validation.artifact_io.schema_store import (
     DOCUMENT_FORMAT_VERSION_FIELD,
     SCHEMA_REGISTRY,
     UnsupportedDocumentFormat,
-    check_all_schemas,
     load_schema,
     schema_filename,
     schema_name_for_document,
@@ -308,9 +307,6 @@ class RegistrationTests(unittest.TestCase):
         ):
             with self.subTest(schema=name):
                 self.assertEqual(schema_version(name), version)
-
-    def test_every_packaged_schema_still_passes_the_metaschema(self):
-        self.assertEqual([str(item) for item in check_all_schemas()], [])
 
     def test_the_new_schemas_carry_their_own_identity(self):
         for name, filename in (

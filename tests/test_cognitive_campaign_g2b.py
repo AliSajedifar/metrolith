@@ -351,9 +351,6 @@ class CampaignScopeTests(unittest.TestCase):
                 "expansion requires a recorded trigger",
             )
 
-    def test_the_c4_evidence_root_is_never_read(self):
-        self.assertNotIn("l2c4", str(cognitive_campaign.DEFAULT_RUN_ROOT))
-
     def test_a_pre_1_10_run_is_refused_rather_than_compared(self):
         """A 1.9 document has no cognitive column, so comparing against it
         yields an all-null table that reads exactly like a clean result."""

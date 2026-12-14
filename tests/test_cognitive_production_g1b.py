@@ -7,10 +7,8 @@ other way round.** A disagreement is an implementation defect until the frozen
 table says otherwise, and if the table itself were contradictory the correct
 response is to stop, not to edit an expectation.
 
-At G1-B nothing was persisted. G1-C changed that: the value now reaches
-`callables.csv` under Artifact Schema 1.10.0 and Complexity Contract 2.0.0, and
-`ScopeBoundaryTests` below pins the boundary as it stands today rather than the
-one that applied when this file was written.
+The persistence checks distinguish current callable rows from archived
+pre-1.10 evidence. The presentation checks cover shared aggregate calculations.
 """
 
 from __future__ import annotations
@@ -228,55 +226,24 @@ class InvariantTests(unittest.TestCase):
 
 
 class ScopeBoundaryTests(unittest.TestCase):
-    """The boundary as it stands after G1-C.
-
-    G1-B forbade persistence outright and these tests asserted that. G1-C
-    authorized persistence, Complexity Contract 2.0.0 and Artifact Schema
-    1.10.0, so the guards moved rather than being deleted: what they now pin is
-    the line that still holds.
-    """
-
     def test_cognitive_columns_match_the_active_and_historical_contracts(self):
-        from modules.callable_ledger import CALLABLE_COLUMNS
+        from modules.callable_ledger import AGGREGATE_FIELDS, CALLABLE_COLUMNS
         from validation.artifact_io.schema_store import load_schema, schema_name_for
 
         self.assertIn("cognitive_complexity", CALLABLE_COLUMNS)
+        self.assertFalse(any("cognitive" in name for name in AGGREGATE_FIELDS))
         self.assertIn("cognitive_complexity", load_schema("callable_row")["properties"])
         old = load_schema(schema_name_for("callable_row", "1.9.0"))
         self.assertNotIn("cognitive_complexity", old["properties"])
 
-    def test_complexity_contract_2_exists_and_metric_contract_did_not_move(self):
-        from modules.config import (
-            COMPLEXITY_CONTRACT_VERSION, METRIC_CONTRACT_VERSION,
-        )
-
-        self.assertTrue(
-            (REPOSITORY_ROOT / "docs/COMPLEXITY_CONTRACT_V2.md").is_file()
-        )
-        self.assertEqual(COMPLEXITY_CONTRACT_VERSION, "2.0.0")
-        self.assertEqual(METRIC_CONTRACT_VERSION, "3.0.0")
-
     def test_the_presentation_seam_owns_every_cognitive_surface(self):
-        """**Superseded in scope at G2-C, kept as an architectural invariant.**
-
-        At G1-B this asserted that no aggregate, report or diff mentioned
-        cognitive complexity at all -- the scope boundary of that gate. G2-C
-        then integrated the metric, so the assertion that survives is the one
-        that made the original checkable: every surface goes through
-        `complexity_view`, and none of them computes a cognitive figure of its
-        own. Four renderers deriving their own aggregates is how four answers
-        appear.
-        """
-        from pathlib import Path
-
-        root = Path(__file__).resolve().parents[1] / "modules"
+        """Summary, diff and diagnostics share the same aggregate definition."""
+        root = REPOSITORY_ROOT / "modules"
         seam = (root / "complexity_view.py").read_text(encoding="utf-8")
         self.assertIn("cognitive_aggregate", seam)
         for name in ("summary.py", "revision_diff.py", "diagnostics.py"):
             body = (root / name).read_text(encoding="utf-8")
             with self.subTest(name):
-                if "cognitive" not in body:
-                    continue
                 self.assertNotIn(
                     "def cognitive_aggregate", body,
                     "the aggregate is defined once, in the presentation seam",

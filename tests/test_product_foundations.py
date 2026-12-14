@@ -190,14 +190,3 @@ def test_revision_ancestry_accepts_the_existing_bare_cache_shape(tmp_path):
     pair = resolve_revision_pair(bare, sha, sha)
     assert pair.ancestry == "ancestor"
     assert pair.base.sha == pair.head.sha == sha
-
-
-def test_readme_above_fold_is_local_and_does_not_claim_deferred_products():
-    top = (ROOT / "README.md").read_text(encoding="utf-8")[:7000]
-    assert "Evidence, not scores." in top
-    assert "metrolith example run --local" in top
-    assert "Local PASS does not establish protected organizational approval." in top
-    assert "hosted Story/Explorer is a separate companion to the CLI's offline HTML report" in top
-    usage = (ROOT / "docs" / "USAGE.md").read_text(encoding="utf-8")
-    assert "LOCAL — UNPROTECTED" in usage
-    assert "Offline Explorer" not in top

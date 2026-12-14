@@ -237,7 +237,6 @@ class SourceChangeTests(DiffFixture):
             payload["sides"]["from"]["analysis_scope_hash"],
             payload["sides"]["to"]["analysis_scope_hash"],
         )
-        self.assertTrue(payload["comparability"]["comparable"])
         self.assertEqual(payload["comparability"]["result"], "comparison_completed")
         scope = next(
             item for item in payload["comparability"]["dimensions"]

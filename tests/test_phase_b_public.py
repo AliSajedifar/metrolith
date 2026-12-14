@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
-import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,29 +17,8 @@ from modules.policy.document_v2 import load_any_policy
 from modules.presentation import wrap_prose
 from validation.artifact_io.schema_store import SCHEMA_REGISTRY, load_schema
 
-ROOT = Path(__file__).resolve().parents[1]
-
 
 class PublicDistributionTests(unittest.TestCase):
-    def test_readme_links_resolve_without_private_archive_targets(self):
-        text = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertNotIn("../archive", text)
-        for target in re.findall(r"\]\(([^)]+)\)", text):
-            if target.startswith(("https://", "http://", "#")):
-                continue
-            relative = Path(target.split("#", 1)[0])
-            self.assertFalse(relative.is_absolute(), target)
-            resolved = (ROOT / relative).resolve()
-            self.assertTrue(resolved.is_relative_to(ROOT.resolve()), target)
-            self.assertTrue(resolved.is_file(), target)
-            current = ROOT
-            for part in relative.parts:
-                self.assertIn(part, [entry.name for entry in current.iterdir()], target)
-                current /= part
-        for path in ("CHANGELOG.md", "LICENSE", "docs/PUBLIC_RELEASE_CHECKLIST.md",
-                     "docs/REPRODUCIBILITY.md", "examples/ratchet-rules.json"):
-            self.assertTrue((ROOT / path).is_file(), path)
-
     def test_all_schema_registrations_resolve_and_no_resource_is_unregistered(self):
         resource_root = files("validation.resources").joinpath("schemas")
         actual = {p.name for p in resource_root.iterdir() if p.name.endswith(".json")}

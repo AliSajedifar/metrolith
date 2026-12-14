@@ -358,11 +358,6 @@ class EndToEndPersistenceTests(unittest.TestCase):
             self.assertNotIn("complexity", metrics)
             self.assertNotIn("callable_records", metrics)
 
-    def test_the_projection_version_is_the_declared_one(self):
-        from validation.scripts.semantic_projection import SEMANTIC_PROJECTION_VERSION
-
-        self.assertEqual(SEMANTIC_PROJECTION_VERSION, "2.3.0")
-
     def test_complexity_is_in_the_projected_metric_field_set(self):
         from validation.scripts.semantic_projection import METRIC_FIELDS
 

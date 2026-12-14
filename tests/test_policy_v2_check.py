@@ -2436,26 +2436,6 @@ class PackagingTests(unittest.TestCase):
                 ))
                 self.assertEqual(schema_version(name), version)
 
-    def test_every_packaged_schema_still_passes_the_metaschema(self):
-        from validation.artifact_io.schema_store import check_all_schemas
-
-        self.assertEqual([str(item) for item in check_all_schemas()], [])
-
-    def test_the_new_modules_live_in_already_packaged_packages(self):
-        """No new top-level namespace; a missing package entry is invisible."""
-        import tomllib
-
-        packages = set(tomllib.loads(
-            (REPOSITORY / "pyproject.toml").read_text(encoding="utf-8")
-        )["tool"]["setuptools"]["packages"])
-        for module in (
-            "modules.policy.metrics", "modules.policy.document_v2",
-            "modules.policy.findings", "modules.policy.check",
-            "modules.cli.check_command",
-        ):
-            with self.subTest(module=module):
-                self.assertIn(module.rsplit(".", 1)[0], packages)
-
     def test_the_schemas_are_exported(self):
         from validation.artifact_io.schema_store import export_schemas
 

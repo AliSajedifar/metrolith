@@ -142,11 +142,8 @@ def check_release_surface(source, logs, *extra_tests):
         "tests/test_release_documentation.py",
         "tests/test_pypi_preparation.py",
         "tests/test_pypi_patch_release.py",
-        "tests/test_metrolith_brand_migration.py::test_readme_primary_surface_is_metrolith_only",
-        "tests/test_product_foundations.py::test_readme_above_fold_is_local_and_does_not_claim_deferred_products",
-        "tests/test_phase_b_public.py::PublicDistributionTests::test_readme_links_resolve_without_private_archive_targets",
-        "tests/test_final_release_hardening.py::FinalCliSurfaceTests::test_readme_links_to_reference_covering_the_audited_commands",
-        "tests/test_final_release_hardening.py::FinalCliSurfaceTests::test_public_reproducibility_claims_keep_the_three_boundaries",
+        "tests/test_metrolith_brand_migration.py::test_canonical_product_distribution_parser_and_version",
+        "tests/test_product_foundations.py::test_check_human_output_labels_local_and_protected_trust",
     )
     run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests, *extra_tests],
         source, logs, "focused-regressions")

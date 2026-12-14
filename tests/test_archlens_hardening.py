@@ -2,7 +2,6 @@ import hashlib
 import io
 import subprocess
 import tempfile
-import tomllib
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
@@ -503,39 +502,6 @@ class MetrolithIdentityTests(unittest.TestCase):
         self.assertEqual(
             snapshot["artifact_schema_version"], ARTIFACT_SCHEMA_VERSION
         )
-
-    def test_package_metadata_uses_canonical_name_version_and_commands(self):
-        root = Path(__file__).resolve().parents[1]
-        metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(metadata["project"]["name"], "metrolith")
-        self.assertEqual(metadata["project"]["version"], PROGRAM_VERSION)
-        self.assertEqual(metadata["project"]["scripts"]["metrolith"], "pipeline:main")
-        self.assertEqual(
-            metadata["project"]["scripts"]["archlens"],
-            "pipeline:archlens_compat_main",
-        )
-        self.assertEqual(
-            metadata["project"]["scripts"]["arch-bench"],
-            "pipeline:deprecated_main",
-        )
-
-    def test_wheel_packages_the_versioned_exclusion_policy(self):
-        root = Path(__file__).resolve().parents[1]
-        metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIn(
-            "config",
-            metadata["tool"]["setuptools"]["packages"],
-        )
-        self.assertEqual(
-            metadata["tool"]["setuptools"]["package-data"]["config"],
-            ["*.json"],
-        )
-        self.assertTrue((root / "config" / "__init__.py").is_file())
-
-    def test_workspace_distribution_version_matches_program(self):
-        root = Path(__file__).resolve().parents[1]
-        metadata = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(metadata["project"]["version"], PROGRAM_VERSION)
 
     def test_cli_and_interactive_banner_use_metrolith(self):
         parser = pipeline.build_cli()

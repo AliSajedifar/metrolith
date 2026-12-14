@@ -620,16 +620,6 @@ class SarifCompatibilityTests(unittest.TestCase):
         document = sarif_module.project_sarif(check_result)
         self.assertEqual(sarif_module.validate_sarif_subset(document), [])
 
-    def test_new_module_is_covered_by_the_existing_packaged_parent(self):
-        import tomllib
-
-        repository = Path(__file__).resolve().parent.parent
-        packages = set(tomllib.loads(
-            (repository / "pyproject.toml").read_text(encoding="utf-8")
-        )["tool"]["setuptools"]["packages"])
-        self.assertIn("modules.policy", packages)
-        self.assertTrue((repository / "modules" / "policy" / "sarif.py").is_file())
-
 
 if __name__ == "__main__":
     unittest.main()

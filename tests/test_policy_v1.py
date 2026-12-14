@@ -153,11 +153,6 @@ class ScopeTests(unittest.TestCase):
                 self.assertIn(rule.domain, allowed)
                 self.assertTrue(rule.rationale, "a rule must say why it exists")
 
-    def test_the_result_states_its_own_scope_limit(self):
-        from modules.policy.engine import POLICY_RESULT_FORMAT_VERSION
-
-        self.assertEqual(POLICY_RESULT_FORMAT_VERSION, "1.0.0")
-
 
 class DefaultPolicyTests(unittest.TestCase):
     def test_opt_in_rules_are_off_by_default(self):

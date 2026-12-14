@@ -340,9 +340,6 @@ class EnvironmentAndArtifactRegressionTests(unittest.TestCase):
         self.assertTrue(validation["passed"], validation["failures"])
         self.assertEqual(len(validation["repository_durations"]), 1)
 
-    def test_strict_profiler_mode_is_a_configuration_option(self):
-        self.assertIn("require_clean_profiler", AnalysisConfig.__dataclass_fields__)
-
     def test_identical_csv_duplicates_are_counted(self):
         path = self.root / "duplicates.csv"
         row = "https://github.com/acme/example,monolith,Python," + "a" * 40 + ",true,note\n"
@@ -357,25 +354,7 @@ class EnvironmentAndArtifactRegressionTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(diagnostics["duplicate_rows_dropped"], 1)
 
-    def test_root_version_option(self):
-        completed = subprocess.run(
-            [sys.executable, "-m", "pipeline", "--version"],
-            cwd=Path(__file__).resolve().parent.parent,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(completed.stdout.strip(), f"Metrolith {PROGRAM_VERSION}")
-
     def test_analyze_command_exists_with_the_local_analysis_surface(self):
-        """Superseded by B1: `analyze` is now an approved command.
-
-        This started life as `test_analyze_command_does_not_exist`, guarding
-        against a documented-but-unimplemented command being silently accepted.
-        Artifact 1.7 / Local Repository Analysis implements it, so the guard is
-        inverted rather than deleted: the point was always that the CLI surface
-        is deliberate and asserted, and that still holds.
-        """
         completed = subprocess.run(
             [sys.executable, "-m", "pipeline", "analyze", "--help"],
             cwd=Path(__file__).resolve().parent.parent,
