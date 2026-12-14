@@ -8,7 +8,6 @@ we detect static aliases and recheck controlled changes before publication.
 """
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import re
@@ -101,6 +100,69 @@ def _derived(path: Path, kind: str) -> bool:
             rb'# Metrolith Changed-Code review brief\n\nFormat `archlens-changed-code` '
             rb'[^\n]+, produced by Metrolith [^\n]+\.\n\n- Status: \*\*[^\n]+\*\*\n', prefix
         ))
+    if kind == "evolution" and prefix.startswith(b"<!DOCTYPE html>"):
+        return bool(re.match(
+            rb'<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+            rb'<meta name="generator" content="metrolith-evolution [0-9.]+">\n'
+            rb'<meta http-equiv="Content-Security-Policy" content="default-src ', prefix
+        )) and "<title>Function evolution · Metrolith</title>".encode() in prefix
+    if kind == "evolution" and prefix.startswith(b"metrolith_evolution_format_version,"):
+        from modules.evolution.table import COLUMNS
+        return prefix.startswith((",".join(COLUMNS) + "\n").encode("ascii"))
+    if kind == "evolution" and not prefix.startswith(b"{"):
+        return bool(re.match(
+            rb'(?:# Metrolith function evolution|Metrolith function evolution [0-9.]+)\n\n'
+            rb'Format `?metrolith-evolution`? [0-9.]+, produced by Metrolith [^\n]+\.\n\n'
+            rb'- Status (?:complete|partial|failed|unavailable)\n', prefix
+        ))
+    if kind == "sensitivity" and prefix.startswith(b"<!DOCTYPE html>"):
+        return bool(re.match(
+            rb'<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+            rb'<meta name="generator" content="metrolith-sensitivity [0-9.]+">\n'
+            rb'<meta http-equiv="Content-Security-Policy" content="default-src ', prefix
+        )) and "<title>Metric sensitivity · Metrolith</title>".encode() in prefix
+    if kind == "sensitivity" and prefix.startswith(b"metrolith_sensitivity_format_version,"):
+        from modules.sensitivity.table import COLUMNS, SUMMARY_COLUMNS
+        return any(prefix.startswith((",".join(columns) + "\n").encode("ascii"))
+                   for columns in (COLUMNS, SUMMARY_COLUMNS))
+    if kind == "sensitivity" and not prefix.startswith(b"{"):
+        return bool(re.match(
+            rb'(?:# Metrolith metric sensitivity|Metrolith metric sensitivity [0-9.]+)\n\n'
+            rb'Format `?metrolith-sensitivity`? [0-9.]+, produced by Metrolith [^\n]+\.\n\n'
+            rb'- Status (?:complete|partial|failed|unavailable)\n', prefix
+        ))
+    if kind == "backtest" and prefix.startswith(b"<!DOCTYPE html>"):
+        return bool(re.match(
+            rb'<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+            rb'<meta name="generator" content="metrolith-backtest [0-9.]+">\n'
+            rb'<meta http-equiv="Content-Security-Policy" content="default-src ', prefix
+        )) and "<title>Temporal backtest · Metrolith</title>".encode() in prefix
+    if kind == "backtest" and prefix.startswith(b"metrolith_backtest_format_version,"):
+        from modules.backtest.table import HEADERS
+        return any(prefix.startswith((",".join(columns) + "\n").encode("ascii"))
+                   for columns in HEADERS.values())
+    if kind == "backtest" and not prefix.startswith(b"{"):
+        return bool(re.match(
+            rb'(?:# Metrolith temporal backtest|Metrolith temporal backtest [0-9.]+)\n\n'
+            rb'Format `?metrolith-backtest`? [0-9.]+, produced by Metrolith [^\n]+\.\n\n'
+            rb'- Status (?:complete|partial|failed|unavailable)\n', prefix
+        ))
+    if kind == "lineage" and prefix.startswith(b"<!DOCTYPE html>"):
+        return bool(re.match(
+            rb'<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+            rb'<meta name="generator" content="metrolith-lineage [0-9.]+">\n'
+            rb'<meta http-equiv="Content-Security-Policy" content="default-src ', prefix
+        )) and "<title>Complexity redistribution · Metrolith</title>".encode() in prefix
+    if kind == "lineage" and prefix.startswith(b"metrolith_lineage_format_version,"):
+        from modules.lineage.table import HEADERS
+        return any(prefix.startswith((",".join(columns) + "\n").encode("ascii"))
+                   for columns in HEADERS.values())
+    if kind == "lineage" and not prefix.startswith(b"{"):
+        return bool(re.match(
+            rb'(?:# Metrolith complexity redistribution|Metrolith complexity redistribution [0-9.]+)\n\n'
+            rb'Format `?metrolith-lineage`? [0-9.]+, produced by Metrolith [^\n]+\.\n\n'
+            rb'- Status (?:complete|partial|failed|unavailable)\n', prefix
+        ))
     markers = {
         "hotspots": (b"Metrolith hotspots ",),
         "duplication": (b"Metrolith duplication ",),
@@ -115,7 +177,33 @@ def _derived(path: Path, kind: str) -> bool:
         return False
     if kind in keys:
         return keys[kind] in value
-    return value.get("format") == {"hotspots": "archlens-hotspots", "duplication": "archlens-duplication", "changed": "archlens-changed-code", "dossier": "archlens-dossier"}.get(kind, "<none>")
+    if kind == "lineage":
+        from modules.lineage import FORMAT, LineageError, validate_document
+
+        if value.get("format") != FORMAT:
+            return False
+        try:
+            validate_document(value)
+        except LineageError:
+            return False
+        return True
+    if kind == "backtest":
+        from modules.backtest import FORMAT, BacktestError, validate_document
+
+        if value.get("format") != FORMAT:
+            return False
+        # A discriminator alone is not enough to replace JSON inside an input
+        # tree. Reconcile the original decisions with their embedded evidence.
+        try:
+            validate_document(value)
+        except BacktestError:
+            return False
+        return True
+    return value.get("format") == {
+        "hotspots": "archlens-hotspots", "duplication": "archlens-duplication",
+        "changed": "archlens-changed-code", "dossier": "archlens-dossier",
+        "evolution": "metrolith-evolution", "sensitivity": "metrolith-sensitivity",
+    }.get(kind, "<none>")
 
 
 class ExportDestination:
@@ -171,6 +259,10 @@ class ExportDestination:
             self._check()
 
     def _discover_admin(self):
+        # A history has one Run per commit, usually sharing a single source
+        # and cache. Avoid walking that same repository once per commit on
+        # overwrite. Keep exact spellings for case-sensitive filesystems.
+        self.sources = list({str(p): p for p in self.sources}.values())
         for source in self.sources:
             for parent in (source, *source.parents):
                 git = parent / ".git"
@@ -190,6 +282,8 @@ class ExportDestination:
             # A bare repository is entirely Git administration.
             if (source / "HEAD").is_file() and (source / "objects").is_dir():
                 self.admin.append(source)
+        self.admin = list({str(p): p for p in self.admin}.values())
+        self.files = list({str(p): p for p in self.files}.values())
 
     def _members(self, root):
         if not root.is_dir():
@@ -235,6 +329,10 @@ class ExportDestination:
             raise ExportOutputError("output already exists; use --overwrite where supported or choose a new output")
 
     def write(self, payload: str):
+        self.write_chunks((payload,))
+
+    def write_chunks(self, chunks):
+        """Publish a complete export even when rows are generated incrementally."""
         if self.path is None:
             return
         temporary = None
@@ -247,7 +345,8 @@ class ExportDestination:
             fd, name = tempfile.mkstemp(prefix=".metrolith-export-", suffix=".tmp", dir=self.path.parent)
             temporary = Path(name)
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-                handle.write(payload)
+                for chunk in chunks:
+                    handle.write(chunk)
                 handle.flush()
                 os.fsync(handle.fileno())
             self._check()

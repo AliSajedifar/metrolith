@@ -32,7 +32,7 @@ every nested callable boundary (frozen table section 7).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Sequence
 
 from modules.syntax_predicates import _node_text
 

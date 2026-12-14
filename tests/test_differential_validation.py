@@ -18,9 +18,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from modules.config import PROGRAM_VERSION
 from validation.differential import definitions, records, study, track_b
 from validation.differential.reference import (
     entity_drivers,
+    environment,
     java_entities,
     line_classifier,
     selection,
@@ -162,6 +164,41 @@ class LineClassifierTests(unittest.TestCase):
             line_classifier.classify("x", "Ruby")
 
 
+def javascript_provisioned() -> bool:
+    package = environment.node_modules_root() / "node_modules/typescript"
+    return environment.node_executable() is not None and package.is_dir()
+
+
+class ReferenceEnvironmentTests(unittest.TestCase):
+    def test_relative_reference_roots_and_unusable_version_probes(self):
+        import os
+        import subprocess
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, ARCHLENS_DIFFVAL_REFS="relative-root"):
+            self.assertEqual(environment.node_modules_root(), Path.cwd() / "relative-root/nodepkgs")
+
+        for status, output in [(1, "v22.20.0"), (0, "v"), (0, "v22.20.1")]:
+            with (
+                self.subTest(status=status, output=output),
+                patch.object(environment, "node_executable", return_value=Path("node")),
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    ["node", "--version"], status, stdout=output, stderr="",
+                )),
+            ):
+                probe = environment.node_tool()
+                self.assertFalse(probe.available)
+                self.assertTrue(probe.reason)
+
+        with (
+            patch.object(java_entities, "_tool", side_effect=lambda name: name),
+            patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                ["javac", "-version"], 1, stdout="javac 17.0.17", stderr="",
+            )),
+        ):
+            self.assertFalse(java_entities.availability().available)
+
+
 class JavaScriptReferenceAdapterRegressionTests(unittest.TestCase):
     """The TypeScript-API adapter must implement the reviewed owner rules.
 
@@ -170,63 +207,68 @@ class JavaScriptReferenceAdapterRegressionTests(unittest.TestCase):
     not call ArchLens or derive expectations from ArchLens output.
     """
 
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="archlens_jsref_")
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-
-    def _analyze(self, source: str, name: str = "case.js") -> dict:
-        path = self.root / name
-        path.write_text(source, encoding="utf-8", newline="\n")
-        payload = entity_drivers.javascript_entities([path])
-        self.assertEqual(payload["totals"]["files_failed"], 0)
-        self.assertEqual(payload["adapter_version"], "1.1.0")
-        self.assertIn("adapter 1.1.0", payload["reference_version"])
-        return payload["files"][0]
+    @classmethod
+    def setUpClass(cls):
+        if not javascript_provisioned():
+            raise unittest.SkipTest("optional Node/TypeScript reference not provisioned")
+        # One normal multi-file invocation. Keep each case in its own module.
+        examples = {
+            "members.js": (
+                "const Named = {\n"
+                "  direct() {},\n"
+                "  nested: { notDirect() {} }\n"
+                "};\n"
+                "Thing.config = { propertyAssigned() {} };\n"
+                "use({ inline() {}, nested: { alsoNotDirect() {} } });\n"
+            ),
+            "local.js": (
+                "function outer() {\n"
+                "  class Local { method() {} }\n"
+                "  return Local;\n"
+                "}\n"
+            ),
+            "default.mjs": "export default function () {}\nexport function named() {}\n",
+            "service.js": "const Service = class { run() {} };\n",
+            "accessors.js": (
+                "const Named = { get direct() { return 1; } };\n"
+                "Object.defineProperties(Target.prototype, {\n"
+                "  value: { get() { return 2; } }\n"
+                "});\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory(prefix="archlens_jsref_") as folder:
+            paths = [Path(folder) / name for name in examples]
+            for path in paths:
+                path.write_text(examples[path.name], encoding="utf-8", newline="\n")
+            cls.payload = entity_drivers.javascript_entities(paths)
+        cls.entries = {Path(row["path"]).name: row for row in cls.payload["files"]}
 
     def test_only_direct_members_of_a_module_bound_object_count(self):
-        entry = self._analyze(
-            "const Named = {\n"
-            "  direct() {},\n"
-            "  nested: { notDirect() {} }\n"
-            "};\n"
-            "Thing.config = { propertyAssigned() {} };\n"
-            "use({ inline() {}, nested: { alsoNotDirect() {} } });\n"
-        )
+        self.assertEqual(self.payload["totals"]["files_failed"], 0)
+        self.assertEqual(self.payload["adapter_version"], "1.1.0")
+        self.assertIn("adapter 1.1.0", self.payload["reference_version"])
+        self.assertEqual(len(self.payload["files"]), 5)
+        entry = self.entries["members.js"]
         self.assertEqual(entry["methods"], 1)
         self.assertEqual(entry["anonymous_container_members"], 4)
 
     def test_members_of_a_local_named_class_are_not_nested_functions(self):
-        entry = self._analyze(
-            "function outer() {\n"
-            "  class Local { method() {} }\n"
-            "  return Local;\n"
-            "}\n"
-        )
+        entry = self.entries["local.js"]
         self.assertEqual(entry["methods"], 2)
         self.assertEqual(entry["nested_functions"], 0)
 
     def test_anonymous_default_declaration_is_not_a_named_function(self):
-        entry = self._analyze(
-            "export default function () {}\n"
-            "export function named() {}\n",
-            "case.mjs",
-        )
+        entry = self.entries["default.mjs"]
         self.assertEqual(entry["methods"], 1)
         self.assertEqual(entry["anonymous_functions"], 1)
 
     def test_stably_assigned_class_expression_has_a_counted_owner(self):
-        entry = self._analyze("const Service = class { run() {} };\n")
+        entry = self.entries["service.js"]
         self.assertEqual(entry["types"], 1)
         self.assertEqual(entry["methods"], 1)
 
     def test_accessors_obey_the_same_direct_owner_boundary(self):
-        entry = self._analyze(
-            "const Named = { get direct() { return 1; } };\n"
-            "Object.defineProperties(Target.prototype, {\n"
-            "  value: { get() { return 2; } }\n"
-            "});\n"
-        )
+        entry = self.entries["accessors.js"]
         self.assertEqual(entry["methods"], 1)
         # `get direct()` is a GetAccessor. The descriptor's `get() {}` is a
         # method whose name is literally "get", not accessor syntax.
@@ -675,7 +717,7 @@ class Layer1StudyTests(unittest.TestCase):
         from unittest.mock import patch
 
         root = LAYER1 / case
-        with patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"):
+        with patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION):
             run_directory, summary = study.analyze_subject(
                 root, self.root / case, subject_key=f"layer1-{case}",
                 expected_language=language,
@@ -733,13 +775,18 @@ class Layer1StudyTests(unittest.TestCase):
         self.assertEqual(comparison["archlens_included_count"], 1)
 
     def test_entity_metrics_are_now_evaluated_for_every_language(self):
-        """The provisioned references cover all five languages."""
+        """Check exact counts where provisioned and missing evidence everywhere else."""
         from validation.differential import track_a
 
-        for case, language in (
-            ("python", "Python"), ("java", "Java"),
-            ("javascript", "JavaScript"), ("typescript", "TypeScript"),
-            ("go", "Go"),
+        js = javascript_provisioned()
+        # A system Go on PATH may be a different version. A deliberately
+        # provisioned Go must work even when the version probe itself fails.
+        go = (environment.DEFAULT_ROOT / environment.GO_PATH).is_file()
+        for case, language, provisioned in (
+            ("python", "Python", environment.python_package_available("parso")),
+            ("java", "Java", java_entities.availability().available),
+            ("javascript", "JavaScript", js), ("typescript", "TypeScript", js),
+            ("go", "Go", go or environment.go_tool().available),
         ):
             with self.subTest(language=language):
                 root, run_directory, context = self._run(case, language)
@@ -750,11 +797,21 @@ class Layer1StudyTests(unittest.TestCase):
                     f"{language} produced no entity comparison",
                 )
                 for record in found:
+                    if not provisioned:
+                        self.assertEqual(record.agreement_status, records.AGREEMENT_NOT_EVALUABLE)
+                        self.assertIsNone(record.reference_result)
+                        self.assertIsNone(record.difference)
+                        self.assertTrue(record.evidence_paths)
+                        self.assertTrue(record.not_evaluable_reason.startswith(
+                            "JavaReferenceError:" if language == "Java" else "ReferenceUnavailable:"
+                        ))
+                        continue
                     self.assertEqual(
                         record.agreement_status, records.AGREEMENT_EXACT,
                         f"{language} {record.metric}: ArchLens "
                         f"{record.archlens_result} vs reference "
-                        f"{record.reference_result} ({record.evidence_paths})",
+                        f"{record.reference_result} ({record.evidence_paths}, "
+                        f"{record.not_evaluable_reason})",
                     )
 
     def test_a_reference_that_cannot_run_is_recorded_not_skipped(self):

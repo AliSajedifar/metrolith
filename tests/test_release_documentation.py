@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 import pipeline
+from modules.config import ARTIFACT_SCHEMA_VERSION, INVENTORY_SCHEMA_VERSION, PROGRAM_VERSION
 
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -40,9 +41,50 @@ class ReleaseDocumentationTests(unittest.TestCase):
 
     def test_current_commands_are_not_denied_or_omitted(self):
         self.assertNotIn("There is no `metrolith analyze` command", self.readme)
-        for command in ("analyze", "diff", "duplication", "changed"):
+        for command in ("analyze", "diff", "duplication", "changed", "evolution", "sensitivity", "backtest", "lineage"):
             with self.subTest(command=command):
                 self.assertIn(f"metrolith {command}", self.readme + self.usage)
+
+    def test_function_evolution_examples_and_matching_contract_are_discoverable(self):
+        guide = (REPOSITORY / "docs/FUNCTION_EVOLUTION.md").read_text(encoding="utf-8")
+        for entry in (self.usage, self.readme, self.reproducibility):
+            self.assertIn("FUNCTION_EVOLUTION.md", entry)
+        for flag in ("--history", "--matching", "--from-json", "--max-steps", "--function",
+                     "--path", "--format html", "--format csv", "--all-files", "--progress", "--timings"):
+            self.assertIn(flag, guide)
+        self.assertIn("metrolith-evolution", guide)
+        self.assertIn("examples.evolution_demo", guide)
+
+    def test_sensitivity_guide_covers_replay_and_comparison_choices(self):
+        guide = (REPOSITORY / "docs/METRIC_SENSITIVITY.md").read_text(encoding="utf-8")
+        for entry in (self.usage, self.readme, self.reproducibility):
+            self.assertIn("METRIC_SENSITIVITY.md", entry)
+        for flag in ("--run", "--from-json", "--revision", "--history", "--metrics", "--top-k",
+                     "--threshold", "--by-language", "--format summary-csv", "--format html"):
+            self.assertIn(flag, guide)
+        self.assertIn("metrolith-sensitivity", guide)
+        self.assertIn("examples.sensitivity_demo", guide)
+
+    def test_backtest_study_design_and_replay_are_discoverable(self):
+        guide = (REPOSITORY / "docs/TEMPORAL_BACKTESTING.md").read_text(encoding="utf-8")
+        for entry in (self.usage, self.readme, self.reproducibility):
+            self.assertIn("TEMPORAL_BACKTESTING.md", entry)
+        for term in ("--lookback", "--horizon", "--stride", "--unit days", "--from-json", "--budgets",
+                     "--cost-model", "--count-weight", "--packing", "--follow-matching", "--cohort",
+                     "--format observations-csv", "--format summary-csv", "--format pairs-csv", "--format html",
+                     "metrolith-backtest", "examples.backtest_demo", "decision_sha256"):
+            self.assertIn(term, guide)
+
+    def test_lineage_contract_and_examples_are_discoverable(self):
+        guide = (REPOSITORY / "docs/COMPLEXITY_REDISTRIBUTION.md").read_text(encoding="utf-8")
+        for entry in (self.usage, self.readme, self.reproducibility):
+            self.assertIn("COMPLEXITY_REDISTRIBUTION.md", entry)
+        for term in ("--events", "--events-format", "--history-json", "--from-json", "--horizon",
+                     "--format members-csv", "--format sites-csv", "--format attempts-csv",
+                     "--format decisions-csv", "--format selections-csv", "--format ranks-csv",
+                     "--format html", "metrolith-lineage-events", "examples.lineage_demo",
+                     "decision_sha256", "RefactoringMiner", "Inline Method"):
+            self.assertIn(term, guide)
 
     def test_changelog_preserves_38_history_and_names_the_40_migration(self):
         # Authenticated first production upload date (UTC); no network or clock dependency.
@@ -53,13 +95,20 @@ class ReleaseDocumentationTests(unittest.TestCase):
         self.assertNotIn("## 4.0.0 - unreleased", self.changelog)
         citation = (REPOSITORY / "CITATION.cff").read_text(encoding="utf-8")
         project = tomllib.loads((REPOSITORY / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-        self.assertEqual(project["version"], "4.0.1")
-        self.assertRegex(citation, r'(?m)^version: "4\.0\.1"$')
+        version = project["version"]
+        self.assertEqual(PROGRAM_VERSION, version)
+        self.assertIn(f"| Metrolith | {version} |", self.usage)
+        self.assertIn(f"| Inventory Schema | {INVENTORY_SCHEMA_VERSION} |", self.usage)
+        self.assertIn(f"| Artifact Schema | {ARTIFACT_SCHEMA_VERSION} |", self.usage)
+        self.assertRegex(citation, rf'(?m)^version: "{re.escape(version)}"$')
         self.assertNotIn("date-released:", citation)  # Record the actual upload date after publication.
         self.assertNotIn("unreleased software", citation)
         publishing = (REPOSITORY / "docs/PYPI_PUBLISHING.md").read_text(encoding="utf-8")
         for doc in (self.changelog, publishing, self.checklist):
             self.assertIn(date, doc)
+            self.assertIn("2026-09-15", doc)
+            self.assertIn("34944902313", doc)
+            self.assertIn("bb04e053ad35d6940779eaf1fd37a23b436c4ed5", doc)
             self.assertIn("34788631105", doc)
             self.assertIn("0fba1c9d0b57fa16524ca8bb9ac4315430442f95", doc)
         self.assertIn("## 3.8.0 - unreleased", self.changelog)
@@ -67,6 +116,23 @@ class ReleaseDocumentationTests(unittest.TestCase):
         for command in ("archlens diff", "archlens duplication", "archlens changed"):
             with self.subTest(command=command):
                 self.assertIn(command, self.changelog)
+
+    def test_package_description_links_resolve_outside_a_git_checkout(self):
+        prefix = "https://github.com/AliSajedifar/metrolith/blob/main/"
+        for name in ("README.md", "examples/README.md"):
+            document = (REPOSITORY / name).read_text(encoding="utf-8")
+            links = re.findall(r"\]\(([^)]+)\)", document)
+            self.assertIn(prefix + "docs/USAGE.md", links)
+            for link in links:
+                with self.subTest(document=name, link=link):
+                    target = link.partition("#")[0]
+                    if link.startswith(prefix):
+                        self.assertTrue((REPOSITORY / target.removeprefix(prefix)).is_file())
+                    elif not link.startswith("https://"):
+                        # The wheel includes example inputs and scripts, but no sibling docs tree.
+                        self.assertEqual(name, "examples/README.md")
+                        self.assertNotIn("..", Path(target).parts)
+                        self.assertTrue((REPOSITORY / "examples" / target).is_file())
 
     def test_readme_documents_the_completed_policy_evidence_surface(self):
         self.assertNotIn(

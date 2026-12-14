@@ -61,6 +61,10 @@ def availability() -> ReferenceAvailability:
         return ReferenceAvailability(
             False, None, f"javac could not be executed: {type(exc).__name__}: {exc}"
         )
+    if completed.returncode:
+        return ReferenceAvailability(
+            False, None, f"javac version probe failed with exit code {completed.returncode}",
+        )
     raw = (completed.stdout or completed.stderr or "").strip()
     match = re.search(r"(\d+(?:\.\d+)*(?:_\d+)?)", raw)
     if match is None:

@@ -17,6 +17,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from modules.subject import subject_key_of
 from modules.config import ARTIFACT_SCHEMA_VERSION, PROGRAM_VERSION
+from validation.artifact_io.names import artifact_slug
 
 
 def utc_now() -> str:
@@ -62,7 +63,7 @@ def atomic_write_json(path: str | Path, value: Any) -> Path:
 def atomic_write_csv(
     path: str | Path,
     fieldnames: list[str],
-    rows: Iterable[dict[str, Any]],
+    rows: Iterable[Mapping[str, Any]],
     *,
     required_fields: Iterable[str] = (),
 ) -> Path:
@@ -74,14 +75,6 @@ def atomic_write_csv(
             f"Required CSV fields are absent from {path.name}: "
             + ", ".join(absent_from_schema)
         )
-    materialized = list(rows)
-    for index, row in enumerate(materialized, start=1):
-        missing = sorted(field for field in required if field not in row)
-        if missing:
-            raise ValueError(
-                f"{path.name} row {index} is missing required fields: "
-                + ", ".join(missing)
-            )
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(temporary_name)
@@ -89,17 +82,23 @@ def atomic_write_csv(
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore", lineterminator="\n")
             writer.writeheader()
-            writer.writerows(
-                {
+            # Validate and encode a single row at a time. Any failure discards
+            # the temporary file, leaving a previously published CSV intact.
+            for index, row in enumerate(rows, start=1):
+                if required:
+                    missing = sorted(field for field in required if field not in row)
+                    if missing:
+                        raise ValueError(
+                            f"{path.name} row {index} is missing required fields: "
+                            + ", ".join(missing)
+                        )
+                writer.writerow({
                     key: (
-                        json.dumps(value, ensure_ascii=False, sort_keys=True)
-                        if isinstance(value, (dict, list, tuple))
-                        else value
+                        json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+                        if isinstance(value, (dict, list, tuple)) else value
                     )
                     for key, value in row.items()
-                }
-                for row in materialized
-            )
+                })
             handle.flush()
             os.fsync(handle.fileno())
         _replace_with_retry(temporary, path)
@@ -125,6 +124,8 @@ class StructuredRunLogger:
         commit_sha: str | None = None,
         error_type: str | None = None,
         exception_details: str | None = None,
+        *,
+        subject_key: str | None = None,
     ) -> None:
         event = {
             "product_name": "Metrolith",
@@ -139,23 +140,13 @@ class StructuredRunLogger:
             "message": message,
             "exception_details": exception_details,
         }
+        if subject_key is not None:
+            event["subject_key"] = subject_key
         line = json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
         with self._lock:
             with self.path.open("a", encoding="utf-8", newline="") as handle:
                 handle.write(line)
                 handle.flush()
-
-
-def artifact_slug(result: Mapping[str, Any]) -> str:
-    """Portable filename stem shared by every per-subject artifact family."""
-
-    owner = result.get("repository_owner") or "unknown"
-    name = result.get("repository_name") or uuid.uuid4().hex[:8]
-    safe = lambda value: "".join(char if char.isalnum() or char in "._-" else "_" for char in str(value))
-    return f"{safe(owner)}__{safe(name)}"
-
-
-_slug = artifact_slug
 
 
 def _run_repository_slug(value: str) -> str:
@@ -422,7 +413,6 @@ class RunArtifacts:
         try:
             from validation.artifact_io.compatibility import CompatibilityState
             from validation.artifact_io.reader import ImmutableRunView
-            from validation.artifact_io.schema_store import validate_document
 
             view = ImmutableRunView(self.run_dir)
 
@@ -525,195 +515,95 @@ class RunArtifacts:
             problems.extend(f"candidate {label}: {error.message}" for error in real)
         return problems
 
-    def _complexity_completeness_problems(
-        self, status_candidate: Path | None
-    ) -> list[str]:
-        """Artifact Schema 1.9 completeness, checked against EXACT bytes on disk.
+    def _complexity_completeness_problems(self, status_candidate: Path | None) -> list[str]:
+        """Reconcile the staged terminal state and persisted rows per subject.
 
-        Deliberately NOT part of `_self_validation_problems`, whose documented
-        scope is structural admission and decoding only and which must never
-        recompute a measurement conclusion. This is a semantic cross-file
-        invariant and needs its own layer.
-
-        Everything it reads is decoded from disk: the staged candidate
-        `run_status.json.candidate` bytes, and the persisted `analysis.json` and
-        callables artifacts through the strict reader. It never consults the
-        in-memory results that produced them, because serialization is exactly
-        where a value that was fine in memory becomes one the contract forbids.
-
-        The rule:
-
-        * a repository declaring `complete` or `partial` complexity MUST have the
-          callable artifact, and its row count must reconcile;
-        * absence is permitted only when every repository is `failed` or
-          `not_applicable` AND each carries a typed `unavailable_reason`.
+        Structural admission happens separately. This check uses the written
+        analysis and callable ledger, never the objects passed to the writer.
+        A single stream supplies both counts and cognitive value checks.
         """
-        import json as _json
-
+        from archlens_json import ARTIFACT_JSON_LIMITS, load_file
+        from modules.callable_ledger import cognitive_state_for
+        from validation.artifact_io.errors import ArtifactStructureError
         from validation.artifact_io.reader import open_run
 
         problems: list[str] = []
         try:
             view = open_run(self.run_dir)
-        except Exception as exc:  # pragma: no cover - reader failures surface above
-            return [f"complexity completeness could not open the run: {exc}"]
+            generation = _generation_of(view.declared_artifact_schema)
+            if generation < (1, 9):
+                return []
+            has_cognitive = generation >= (1, 10)
+            expected: dict[str, int] = {}
+            seen: set[str] = set()
+            for repository in view.repositories:
+                subject = subject_key_of(repository)
+                if subject in seen:
+                    problems.append(f"duplicate complexity subject {subject!r}")
+                seen.add(subject)
+                block = repository_complexity(repository)
+                if block is None:
+                    problems.append(f"{subject}: repository carries no complexity summary")
+                    continue
+                status = block.get("status")
+                if status in {"complete", "partial"}:
+                    aggregate = block.get("aggregate")
+                    count = aggregate.get("callable_count") if isinstance(aggregate, Mapping) else None
+                    if type(count) is not int or count < 0:
+                        problems.append(f"{subject}: invalid declared callable_count")
+                    else:
+                        expected[subject] = count
+                elif status not in {"failed", "not_applicable"}:
+                    problems.append(f"{subject}: unknown complexity status {status!r}")
+                    continue
+                elif not block.get("unavailable_reason") and not _failed_before_measurement(repository):
+                    problems.append(f"{subject}: complexity status {status!r} without a typed unavailable_reason")
+                if has_cognitive and block.get("cognitive_measurement_state") != cognitive_state_for(status):
+                    problems.append(f"{subject}: cognitive_measurement_state disagrees with structural status")
 
-        # Applies to 1.9 AND EVERY LATER GENERATION. A `startswith("1.9")` test
-        # silently disabled this entire layer the moment the native schema
-        # became 1.10 -- the check returned no problems for any run, which reads
-        # exactly like a clean result. Caught by the C3 mutation tests, which is
-        # what they are for.
-        if _generation_of(view.declared_artifact_schema) < (1, 9):
-            return []
+            if status_candidate is not None:
+                staged = load_file(status_candidate, limits=ARTIFACT_JSON_LIMITS)
+                fields = ["complexity_measurement_state"]
+                if has_cognitive:
+                    fields.append("cognitive_measurement_state")
+                for name in fields:
+                    state = staged.get(name)
+                    if state != ("measured" if expected else "unavailable"):
+                        problems.append(
+                            f"terminal run_status.json declares {name}={state!r} while "
+                            f"{len(expected)} subjects report an evaluable state"
+                        )
 
-        repositories = list(view.repositories)
-        evaluable: list[Mapping[str, Any]] = []
-        for repository in repositories:
-            complexity = repository_complexity(dict(repository))
-            subject = repository.get("subject_key") or repository.get("repository_url")
-            if complexity is None:
-                problems.append(
-                    f"{subject}: a native 1.9 repository document carries no "
-                    f"complexity summary"
-                )
-                continue
-            status = complexity.get("status")
-            if status in {"complete", "partial"}:
-                evaluable.append(repository)
-            elif complexity.get("unavailable_reason") in (None, ""):
-                problems.append(
-                    f"{subject}: complexity status {status!r} without a typed "
-                    f"unavailable_reason; absence must always be explained"
-                )
+            # An evaluable repository with zero callables still requires a
+            # ledger with its declared columns. Missing and empty differ.
+            if not view.has_callable_artifact:
+                if expected:
+                    problems.append("complexity is complete/partial but no callable artifact was published")
+                return problems
+            if not expected:
+                problems.append("callable artifact published without any evaluable complexity measurement")
 
-        present = view.has_callable_artifact
-        if evaluable and not present:
-            names = ", ".join(
-                str(item.get("subject_key")) for item in evaluable[:5]
-            )
-            problems.append(
-                f"complexity is complete/partial for {len(evaluable)} repository/ies "
-                f"({names}) but no callable artifact was published"
-            )
-        if evaluable and present:
-            declared_rows = sum(
-                int((repository_complexity(dict(item)) or {})
-                    .get("aggregate", {}).get("callable_count") or 0)
-                for item in evaluable
-            )
-            try:
-                written_rows = sum(1 for _ in view.stream_callables())
-            except Exception as exc:
-                problems.append(f"callable artifact is unreadable: {exc}")
-                written_rows = None
-            if written_rows is not None and written_rows != declared_rows:
-                problems.append(
-                    f"callable artifact holds {written_rows} row(s) but the "
-                    f"repository summaries declare {declared_rows}"
-                )
-
-        # The staged terminal status must agree with what was actually measured.
-        if status_candidate is not None and status_candidate.is_file():
-            try:
-                staged = _json.loads(status_candidate.read_text(encoding="utf-8"))
-            except Exception as exc:
-                problems.append(f"candidate run_status.json is unreadable: {exc}")
-            else:
-                state = staged.get("complexity_measurement_state")
-                if state is None:
+            observed: Counter[str] = Counter()
+            cognitive_problem = None
+            for row in view.stream_callables():
+                observed[subject_key_of(row)] += 1
+                if has_cognitive and cognitive_problem is None:
+                    cognitive_problem = _cognitive_row_problem(row)
+            if cognitive_problem:
+                problems.append(cognitive_problem)
+            for subject in sorted(expected.keys() | observed.keys()):
+                if subject not in expected or observed[subject] != expected[subject]:
                     problems.append(
-                        "terminal run_status.json declares no "
-                        "complexity_measurement_state"
+                        f"{subject}: callable artifact holds {observed[subject]} row(s) but "
+                        f"the repository summary declares {expected.get(subject)!r}"
                     )
-                elif (state == "measured") != bool(evaluable):
-                    problems.append(
-                        f"terminal run_status.json declares "
-                        f"complexity_measurement_state={state!r} while "
-                        f"{len(evaluable)} repository/ies report an evaluable state"
-                    )
-
-                # Complexity Contract 2.0.0 section 12.9. A run claiming
-                # cognitive measurement must carry the artifact that holds it,
-                # and every row in that artifact must obey the never-zero rule.
-                # Read from the STAGED AND WRITTEN BYTES through the strict
-                # reader, never from producer memory.
-                cognitive = staged.get("cognitive_measurement_state")
-                if _generation_of(view.declared_artifact_schema) < (1, 10):
-                    # A pre-1.10 run has no cognitive state and owes none:
-                    # absence is the fact that marks it, not an omission.
-                    pass
-                elif cognitive is None:
-                    problems.append(
-                        "terminal run_status.json declares no "
-                        "cognitive_measurement_state; a native 1.10 run must "
-                        "say whether cognitive complexity was measured, and "
-                        "absence means only that a run predates 1.10"
-                    )
-                elif cognitive == "measured":
-                    problems.extend(
-                        self._cognitive_completeness_problems(cognitive)
-                    )
-        return problems
-
-    @staticmethod
-    def _generation(declared: Any) -> tuple[int, int]:
-        return _generation_of(declared)
-
-    def _cognitive_completeness_problems(self, state: str) -> list[str]:
-        """Bytes on disk must support a claimed cognitive measurement.
-
-        Separate from `_complexity_completeness_problems` for the same reason
-        that one is separate from `_self_validation_problems`: each layer has a
-        stated scope, and widening one to carry another's obligation is how a
-        check stops being reviewable.
-        """
-        problems: list[str] = []
-        try:
-            from validation.artifact_io.reader import open_run
-
-            view = open_run(self.run_dir)
-        except Exception as exc:  # pragma: no cover - defensive
-            return [f"cognitive completeness could not read the run: {exc}"]
-
-        if not view.has_callable_artifact:
-            return [
-                f"run_status.json declares cognitive_measurement_state="
-                f"{state!r} but no callable artifact was written; a claimed "
-                f"measurement must be carried by the bytes that hold it"
-            ]
-
-        # A measured scope holding ZERO callables is a verified zero, not a
-        # missing measurement: a run over sources that genuinely contain no
-        # callable measured complexity and found none. C3 built that
-        # distinction and reconciles the declared count against the written
-        # one; re-deriving it here as "no rows means not measured" contradicted
-        # it and failed a legitimate run.
-        for row in view.stream_callables():
-            status = row.get("structural_complexity_status")
-            value = row.get("cognitive_complexity")
-            if "cognitive_complexity" not in row:
-                problems.append(
-                    "a persisted callable row carries no cognitive_complexity "
-                    "column while the run claims cognitive measurement"
-                )
-                break
-            if status == "failed" and value not in (None, ""):
-                problems.append(
-                    f"callable row {row.get('callable_row_id')!r} reports "
-                    f"cognitive_complexity={value!r} under a failed status; an "
-                    f"unavailable measurement is NULL and never 0"
-                )
-            if status == "complete" and value in (None, ""):
-                problems.append(
-                    f"callable row {row.get('callable_row_id')!r} reports no "
-                    f"cognitive_complexity under a complete status; 0 is a "
-                    f"measured value and must be written as one"
-                )
+        except (ArtifactStructureError, OSError, TypeError, ValueError) as exc:
+            problems.append(f"complexity completeness could not read the recorded evidence: {exc}")
         return problems
 
     def checkpoint_repository(self, result: dict[str, Any], stage: str) -> Path:
         """Atomically persist one repository without weakening an existing core checkpoint."""
-        path = self.run_dir / "repositories" / f"{_slug(result)}.json"
+        path = self.run_dir / "repositories" / f"{artifact_slug(result)}.json"
         snapshot = dict(result)
         snapshot["checkpoint_status"] = stage
         snapshot["checkpoint_updated_at"] = utc_now()
@@ -1274,15 +1164,20 @@ class RunArtifacts:
         retry_rows = [
             _repository_input_row(result, fall_back_to_requested=True)
             for result in ordered
-            if result.get("metrics", {}).get("aggregate", {}).get("metric_status")
-            in {"partial", "failed"}
-            or result.get("metrics", {}).get("aggregate", {}).get("inventory_status")
-            in {"partial", "failed"}
+            if result.get("repository_url")
+            and result.get("source_mode") in (None, "remote_git_revision")
+            and (
+                result.get("metrics", {}).get("aggregate", {}).get("metric_status")
+                in {"partial", "failed"}
+                or result.get("metrics", {}).get("aggregate", {}).get("inventory_status")
+                in {"partial", "failed"}
+            )
         ]
         frozen_rows = [
             _repository_input_row(result)
             for result in ordered
-            if result.get("acquisition", {}).get("analyzed_commit_sha")
+            if result.get("repository_url")
+            and result.get("acquisition", {}).get("analyzed_commit_sha")
             and result.get("acquisition", {}).get("commit_verification_status") == "verified"
         ]
         # Per-file contribution ledger (plan section 14). The components were
@@ -1367,7 +1262,7 @@ class RunArtifacts:
             )
         for result in ordered:
             try:
-                slug = _slug(result)
+                slug = artifact_slug(result)
                 atomic_write_json(self.run_dir / "repositories" / f"{slug}.json", result)
                 atomic_write_text(self.run_dir / "fact_sheets" / f"{slug}.md", render_fact_sheet(result))
             except Exception as exc:
@@ -1763,6 +1658,34 @@ class RunArtifacts:
         return integrity_status
 
 
+def _failed_before_measurement(repository: Mapping[str, Any]) -> bool:
+    """An upstream failure has no file population on which to observe a parser status."""
+    metrics = repository.get("metrics") or {}
+    return (
+        repository.get("analysis_status") in {"failed", "interrupted"}
+        and repository.get("core_metric_status") == "failed"
+        and (repository_complexity(repository) or {}).get("status") == "failed"
+        and metrics.get("complexity_unavailable_reason") in ("acquisition_failure", "repository_analysis_failed")
+        and bool(repository.get("errors"))
+        and not metrics.get("callable_records") and not metrics.get("file_contributions")
+    )
+
+
+def _cognitive_row_problem(row: Mapping[str, Any]) -> str | None:
+    status = row.get("structural_complexity_status")
+    value = row.get("cognitive_complexity")
+    label = f"callable row {row.get('callable_row_id')!r}"
+    if "cognitive_complexity" not in row:
+        return f"{label} carries no cognitive_complexity column"
+    if status == "failed" and value is not None:
+        return f"{label} reports cognitive_complexity={value!r} under a failed status. Use null, never 0."
+    if status == "complete" and value is None:
+        return f"{label} reports no cognitive_complexity under a complete status. 0 is a measured value."
+    if value is not None and (type(value) is not int or value < 0):
+        return f"{label} reports an invalid cognitive_complexity of {value!r}"
+    return None
+
+
 def repository_complexity(result: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """One repository's complexity summary, or ``None`` when it has none."""
     complexity = (result.get("metrics") or {}).get("complexity")
@@ -1855,7 +1778,6 @@ def _catalog_row(result: dict[str, Any]) -> dict[str, Any]:
     aggregate = metrics.get("aggregate", {})
     acquisition = result.get("acquisition", {})
     statuses = result.get("module_statuses", {})
-    errors = result.get("errors", [])
     timings = result.get("timings", {})
     return {
         "subject_key": subject_key_of(result),
@@ -1921,10 +1843,11 @@ def _catalog_row(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _normalized_input_cells(normalization: Any) -> list[dict[str, Any]]:
+def _normalized_input_cells(normalization: Any) -> Iterable[dict[str, Any]]:
     """Render ledger rows for CSV, keeping null and empty string distinct."""
-    rendered: list[dict[str, Any]] = []
-    for row in normalization.as_rows():
+    aggregate = normalization.aggregate_hash
+    for entry in normalization.rows:
+        row = entry.as_row(aggregate)
         cells: dict[str, Any] = {}
         for name, value in row.items():
             if value is None:
@@ -1935,8 +1858,7 @@ def _normalized_input_cells(normalization: Any) -> list[dict[str, Any]]:
                 cells[name] = json.dumps(value, ensure_ascii=False)
             else:
                 cells[name] = value
-        rendered.append(cells)
-    return rendered
+        yield cells
 
 
 def _merge_retry_rows(

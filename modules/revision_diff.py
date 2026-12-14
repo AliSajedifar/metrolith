@@ -40,6 +40,7 @@ reported as absent rather than as zero.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -49,6 +50,7 @@ from modules.cli.compare_command import (
     OBSERVED_DIFFERENCE,
     UNEXPLAINED_RESIDUAL,
 )
+from validation.artifact_io.names import artifact_slug
 
 #: Independent format version for `diff.json`. Not the Artifact Schema version:
 #: this is a derived, explicitly non-authoritative output with its own contract
@@ -195,6 +197,14 @@ class ResolvedSide:
         """The key used for the same-subject decision."""
         return self.natural_subject_key or self.subject_key
 
+    @cached_property
+    def contributions(self) -> dict[str, Mapping[str, Any]] | None:
+        return _ledger_by_path(self.view, self.subject_key)
+
+    @cached_property
+    def cognitive(self) -> _CognitiveSummary | None:
+        return _summarize_cognitive(self)
+
 
 # --------------------------------------------------------------------------
 # Side specifiers
@@ -218,7 +228,7 @@ def parse_side(value: str, label: str, *, source: str | None,
         cache path.
     anything else
         A Git revision of ``source`` — a SHA, tag, or branch. Materialized with
-        ``git archive``; the user's repository is never modified.
+        verified Git blobs. The user's repository remains unchanged.
     """
     text = (value or "").strip()
     if not text:
@@ -255,8 +265,9 @@ def parse_side(value: str, label: str, *, source: str | None,
             f"--{label} {text!r} names a Git revision, which requires a source "
             f"path positional argument"
         )
-    return SideSpec(label=label, kind="revision", source=source, revision=text,
-                    tracked_only=tracked_only)
+    # A committed tree is already fully tracked. The option only selects
+    # working files on a worktree side of this comparison.
+    return SideSpec(label=label, kind="revision", source=source, revision=text)
 
 
 def side_to_repository_spec(spec: SideSpec, *, subject_key: str | None,
@@ -293,6 +304,9 @@ def side_to_repository_spec(spec: SideSpec, *, subject_key: str | None,
 def _dimension(name: str, from_value: Any, to_value: Any, *, blocking: bool,
                rationale: str) -> dict[str, Any]:
     compatible = from_value == to_value
+    if blocking and not all(isinstance(value, str) and value.strip() for value in (from_value, to_value)):
+        compatible = False
+        rationale = f"the required {name} is absent or invalid on at least one side"
     return {
         "dimension": name,
         "from": from_value,
@@ -461,18 +475,22 @@ def _ledger_by_path(view, subject_key: str) -> dict[str, Mapping[str, Any]] | No
 
     found: dict[str, Mapping[str, Any]] = {}
     for row in view.stream_contributions():
-        if subject_key_of(dict(row)) != subject_key:
+        if subject_key_of(row) != subject_key:
             continue
         path = row.get("relative_path")
-        if not path:
-            continue
+        if not path or path in found:
+            raise DiffRefused([{
+                "dimension": "artifact_structure",
+                "from": subject_key, "to": None,
+                "detail": f"missing or duplicate file contribution path {path!r}",
+            }])
         found[str(path)] = row
     return found
 
 
 def _inventory_by_path(view, repository: Mapping[str, Any]) -> dict[str, Mapping[str, Any]] | None:
     """Per-file inventory records for one repository, keyed by relative path."""
-    slug = f"{repository.get('repository_owner')}__{repository.get('repository_name')}"
+    slug = artifact_slug(repository)
     document = view.inventories.get(f"file_inventory/{slug}.json")
     if document is None:
         return None
@@ -509,8 +527,8 @@ def _numeric(value: Any) -> int | None:
 
 def build_file_evidence(left: ResolvedSide, right: ResolvedSide) -> dict[str, Any]:
     """Files added, removed and content-changed, with typed rename evidence."""
-    left_ledger = _ledger_by_path(left.view, left.subject_key)
-    right_ledger = _ledger_by_path(right.view, right.subject_key)
+    left_ledger = left.contributions
+    right_ledger = right.contributions
     left_inventory = _inventory_by_path(left.view, left.repository)
     right_inventory = _inventory_by_path(right.view, right.repository)
 
@@ -862,18 +880,37 @@ def assess_cognitive_comparability(
     }
 
 
-def _cognitive_rows(side: ResolvedSide) -> list[Mapping[str, Any]] | None:
-    """Callable rows for one side, or ``None`` when the run carries none."""
-    if not getattr(side.view, "has_callable_artifact", False):
-        return None
+@dataclass(frozen=True)
+class _CognitiveSummary:
+    total: Mapping[str, Any]
+    languages: Mapping[str, Mapping[str, Any]]
+    files: Mapping[str, Mapping[str, Any]]
+
+
+def _summarize_cognitive(side: ResolvedSide) -> _CognitiveSummary | None:
+    """One ledger pass for the three scopes. Retain only aggregate results."""
+    from modules.complexity_view import aggregate_cognitive_values
     from modules.subject import subject_key_of
 
-    found: list[Mapping[str, Any]] = []
+    if not getattr(side.view, "has_callable_artifact", False):
+        return None
+    values = []
+    languages: dict[str, list[Any]] = {}
+    files: dict[str, list[Any]] = {}
     for row in side.view.stream_callables():
-        if subject_key_of(dict(row)) != side.subject_key:
+        if subject_key_of(row) != side.subject_key:
             continue
-        found.append(row)
-    return found
+        value = row.get("cognitive_complexity")
+        values.append(value)
+        if language := row.get("detected_language"):
+            languages.setdefault(str(language), []).append(value)
+        if path := row.get("relative_path"):
+            files.setdefault(str(path), []).append(value)
+    return _CognitiveSummary(
+        aggregate_cognitive_values(values),
+        {k: aggregate_cognitive_values(v) for k, v in languages.items()},
+        {k: aggregate_cognitive_values(v) for k, v in files.items()},
+    )
 
 
 def build_cognitive_aggregate_deltas(
@@ -882,8 +919,8 @@ def build_cognitive_aggregate_deltas(
     """Repository-level cognitive deltas."""
     from modules import complexity_view
 
-    before = complexity_view.cognitive_aggregate(_cognitive_rows(left) or ())
-    after = complexity_view.cognitive_aggregate(_cognitive_rows(right) or ())
+    before = left.cognitive.total if left.cognitive else {}
+    after = right.cognitive.total if right.cognitive else {}
     found: list[dict[str, Any]] = []
     for dimension in complexity_view.COGNITIVE_AGGREGATE_FIELDS:
         entry = _complexity_delta_entry(
@@ -897,30 +934,14 @@ def build_cognitive_aggregate_deltas(
     return found
 
 
-def _cognitive_by_language(
-    rows: Sequence[Mapping[str, Any]] | None,
-) -> dict[str, Mapping[str, Any]]:
-    from modules import complexity_view
-
-    grouped: dict[str, list[Mapping[str, Any]]] = {}
-    for row in rows or ():
-        language = row.get("detected_language")
-        if language:
-            grouped.setdefault(str(language), []).append(row)
-    return {
-        language: complexity_view.cognitive_aggregate(items)
-        for language, items in sorted(grouped.items())
-    }
-
-
 def build_cognitive_language_deltas(
     left: ResolvedSide, right: ResolvedSide, verdict: Mapping[str, Any]
 ) -> list[dict[str, Any]]:
     """Language-level cognitive deltas, never summed across languages."""
     from modules import complexity_view
 
-    before = _cognitive_by_language(_cognitive_rows(left))
-    after = _cognitive_by_language(_cognitive_rows(right))
+    before = left.cognitive.languages if left.cognitive else {}
+    after = right.cognitive.languages if right.cognitive else {}
     found: list[dict[str, Any]] = []
     for language in sorted(set(before) | set(after)):
         left_row = before.get(language) or {}
@@ -948,16 +969,8 @@ def build_cognitive_file_deltas(
     cross-revision claim, so pairing on it would invent a correspondence the
     contract disclaims. Rows are aggregated per file and the FILES are joined.
     """
-    from modules import complexity_view
-
-    left_rows = _cognitive_rows(left)
-    right_rows = _cognitive_rows(right)
-    if left_rows is None or right_rows is None:
-        missing = [
-            side.spec.label
-            for side, rows in ((left, left_rows), (right, right_rows))
-            if rows is None
-        ]
+    if left.cognitive is None or right.cognitive is None:
+        missing = [side.spec.label for side in (left, right) if side.cognitive is None]
         return {
             "evaluable": False,
             "not_evaluable_reason": (
@@ -973,19 +986,8 @@ def build_cognitive_file_deltas(
             "deltas": [],
         }
 
-    def by_path(rows: Sequence[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
-        grouped: dict[str, list[Mapping[str, Any]]] = {}
-        for row in rows:
-            path = row.get("relative_path")
-            if path:
-                grouped.setdefault(str(path), []).append(row)
-        return {
-            path: complexity_view.cognitive_aggregate(items)
-            for path, items in grouped.items()
-        }
-
-    before = by_path(left_rows)
-    after = by_path(right_rows)
+    before = left.cognitive.files
+    after = right.cognitive.files
     deltas: list[dict[str, Any]] = []
     for path in sorted(set(before) | set(after)):
         left_row = before.get(path) or {}
@@ -1102,8 +1104,8 @@ def build_complexity_file_deltas(
     callable-level matching happens anywhere: `callable_row_id` is
     within-artifact row identity and makes no cross-revision claim.
     """
-    left_ledger = _ledger_by_path(left.view, left.subject_key)
-    right_ledger = _ledger_by_path(right.view, right.subject_key)
+    left_ledger = left.contributions
+    right_ledger = right.contributions
     if left_ledger is None or right_ledger is None:
         missing = [
             side.spec.label
@@ -1201,15 +1203,21 @@ def build_status_changes(left: ResolvedSide, right: ResolvedSide) -> list[dict[s
 
 def build_source_identity_changes(left: ResolvedSide, right: ResolvedSide) -> list[dict[str, Any]]:
     """Category A: how the analyzed source state itself differs."""
+    def requested_revision(side, acquisition):
+        if side.repository.get("source_mode") == "local_git_revision" and acquisition.get("resolved_ref"):
+            return acquisition["resolved_ref"]
+        return acquisition.get("requested_commit_sha")
+
     found: list[dict[str, Any]] = []
     left_acquisition = left.repository.get("acquisition") or {}
     right_acquisition = right.repository.get("acquisition") or {}
     for dimension in SOURCE_IDENTITY_DIMENSIONS:
-        if dimension in ("requested_revision", "analyzed_commit_sha"):
-            key = ("requested_commit_sha" if dimension == "requested_revision"
-                   else "analyzed_commit_sha")
-            before = left_acquisition.get(key)
-            after = right_acquisition.get(key)
+        if dimension == "requested_revision":
+            before = requested_revision(left, left_acquisition)
+            after = requested_revision(right, right_acquisition)
+        elif dimension == "analyzed_commit_sha":
+            before = left_acquisition.get(dimension)
+            after = right_acquisition.get(dimension)
         else:
             before = left.repository.get(dimension)
             after = right.repository.get(dimension)
@@ -1240,8 +1248,8 @@ def attribute_metric_changes(
     contributions do **not** account for, and it is reported rather than
     explained away. An unexplained residual is a finding.
     """
-    left_ledger = _ledger_by_path(left.view, left.subject_key)
-    right_ledger = _ledger_by_path(right.view, right.subject_key)
+    left_ledger = left.contributions
+    right_ledger = right.contributions
 
     attributions: list[dict[str, Any]] = []
     for entry in deltas:
@@ -1265,13 +1273,13 @@ def attribute_metric_changes(
             })
             continue
 
-        def total(paths: Iterable[str], ledger) -> int | None:
+        def total(paths: Iterable[str], ledger, column=field_name) -> int | None:
             running = 0
             for path in paths:
                 row = ledger.get(path)
                 if row is None or row.get("contribution_state") != "contributed":
                     continue
-                value = _numeric(row.get(field_name))
+                value = _numeric(row.get(column))
                 if value is None:
                     return None
                 running += value
@@ -1358,11 +1366,11 @@ def _semantic_hashes(left: ResolvedSide, right: ResolvedSide) -> dict[str, Any]:
     means a semantic dimension moved — it is never, by itself, a statement about
     architectural quality.
     """
-    from validation.scripts.semantic_projection import measurement_semantic_hash
+    from validation.scripts.semantic_projection import hash_measurement_projection, project_view
 
     try:
-        before = measurement_semantic_hash(left.run_directory)
-        after = measurement_semantic_hash(right.run_directory)
+        before = hash_measurement_projection(project_view(left.view, left.run_directory))
+        after = hash_measurement_projection(project_view(right.view, right.run_directory))
     except Exception as exc:  # pragma: no cover - defensive
         return {
             "available": False,

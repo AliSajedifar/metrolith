@@ -126,7 +126,6 @@ class BaselineActionIntegrationTests(unittest.TestCase):
             )
         view = open_run(producing_run)
         repository = view.repositories[0]
-        subject_key = str(repository["subject_key"])
         current = int(repository["metrics"]["aggregate"]["lines_of_code"])
         baseline_value = current - regression
         analysis_path = producing_run / "analysis.json"

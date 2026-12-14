@@ -4,13 +4,12 @@ import json
 import sys
 import subprocess
 import unittest
-from argparse import Namespace
 from contextlib import redirect_stdout, redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
 import pipeline
-from modules.cli import policy_command, report_command, explain_command
+from modules.cli import report_command
 from tests.test_policy_v2_check import RunFixture, _policy, _rule
 
 

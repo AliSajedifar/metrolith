@@ -10,7 +10,6 @@ from __future__ import annotations
 import unittest
 
 from validation.differential.callable_matching import (
-    AMBIGUOUS,
     MATCH_EXACT_SIGNATURE,
     MATCH_NAME_AND_SPAN,
     MATCH_SPAN_ONLY,

@@ -29,7 +29,9 @@ only when asked for. ``catalog.csv`` is deliberately **not** treated as small.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import os
+import re
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType
@@ -38,6 +40,8 @@ from typing import Any, Iterator, Mapping
 from .compatibility import (
     CompatibilityState,
     CompatibilityVerdict,
+    NONTERMINAL_RUN_STATUSES,
+    TERMINAL_RUN_STATUSES,
     RepositoryDocumentVariant,
     RunLifecycle,
     check_inventory_pairing,
@@ -47,17 +51,17 @@ from .compatibility import (
     reconciles_with_analysis,
 )
 from .contracts import contract_for
-from .errors import ArtifactStructureError, StructuralError, StructuralErrorCode
+from .errors import ArtifactStructureError, StructuralError, StructuralErrorCode, raise_structural
 from .legacy_cells import LegacyCellRecovery
-from .paths import Authority, discover_family, resolve_artifact, spec_for_name
+from .paths import discover_family, resolve_artifact
 from .strict_csv import iter_rows, read_rows
-from .strict_json import decode_text, iter_json_lines
-from .strict_json import loads as loads_document_text
+from .strict_json import iter_json_lines, loads_bytes
 from .strict_json import read_bytes as read_document_bytes
 
 # Read during the initial load. `catalog.csv` is absent by design: it is one row
 # per source file and is not small at cohort scale (plan section 8.4).
 EAGER_TABLES = ("sheet_metrics.csv", "language_metrics.csv")
+CORE_FIELDS = ("lines_of_code", "source_files", "classes_structs", "methods_functions")
 
 # Root JSON type each single-document artifact declares.
 DOCUMENT_ROOTS: dict[str, type] = {
@@ -114,8 +118,10 @@ class StrictArtifactReader:
                 self.run_directory, relative,
                 strict_symlinks=self.strict_symlinks, require_exists=True,
             )
-        except ArtifactStructureError:
-            return False
+        except ArtifactStructureError as exc:
+            if exc.code is StructuralErrorCode.ARTIFACT_MISSING:
+                return False
+            raise
         return True
 
     def family(self, artifact_name: str) -> list[str]:
@@ -132,7 +138,7 @@ class StrictArtifactReader:
         )
         root = expect if expect is not None else DOCUMENT_ROOTS.get(relative, dict)
         payload = read_document_bytes(path, relative)
-        document = loads_document_text(decode_text(payload, relative), relative, expect=root)
+        document = loads_bytes(payload, relative, expect=root)
         self._document_bytes[relative] = payload
         self._documents[relative] = document
         return document
@@ -159,7 +165,7 @@ class StrictArtifactReader:
         )
         rows = read_rows(
             path, relative, contract_for(relative, declared_version),
-            max_rows=spec.max_rows,
+            max_rows=spec.max_rows, max_bytes=spec.max_bytes,
             declared_version=declared_version,
             recoveries=self._recoveries,
         )
@@ -167,7 +173,8 @@ class StrictArtifactReader:
         return rows
 
     def stream_table(
-        self, relative: str, *, declared_version: str | None = None
+        self, relative: str, *, declared_version: str | None = None,
+        expected_sha256: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream one tabular artifact without materializing it.
 
@@ -179,7 +186,8 @@ class StrictArtifactReader:
         )
         yield from iter_rows(
             path, relative, contract_for(relative, declared_version),
-            max_rows=spec.max_rows,
+            expected_sha256=expected_sha256,
+            max_rows=spec.max_rows, max_bytes=spec.max_bytes,
             declared_version=declared_version,
             recoveries=self._recoveries,
         )
@@ -190,12 +198,81 @@ class StrictArtifactReader:
         path, spec = resolve_artifact(
             self.run_directory, relative, strict_symlinks=self.strict_symlinks
         )
-        yield from iter_json_lines(path, relative, max_rows=spec.max_rows)
+        yield from iter_json_lines(path, relative, max_rows=spec.max_rows, max_bytes=spec.max_bytes)
 
     @property
     def legacy_recoveries(self) -> tuple[LegacyCellRecovery, ...]:
         """Every finding F-1 recovery announced during this reader's lifetime."""
         return tuple(self._recoveries)
+
+
+def _header_shape_error(relative: str, document: dict[str, Any]) -> str | None:
+    """Guard fields shared by all readers, including partial and legacy runs."""
+    if "run_id" in document and not isinstance(document["run_id"], str):
+        return "run_id must be a string"
+    if relative == "run_status.json":
+        status = document.get("status")
+        if not isinstance(status, str) or (
+            status not in TERMINAL_RUN_STATUSES and status not in NONTERMINAL_RUN_STATUSES
+        ):
+            return "missing or invalid run status"
+    elif relative == "run_manifest.json":
+        for field in ("artifact_schema_version", "input_source"):
+            if document.get(field) is not None and not isinstance(document[field], str):
+                return f"{field} must be a string"
+        for field in ("effective_configuration", "grammar_versions", "benchmark_environment"):
+            if document.get(field) is not None and not isinstance(document[field], dict):
+                return f"{field} must be an object"
+    return None
+
+
+def _result_shape_error(row: Any) -> str | None:
+    """Check the container types shared by readers of all artifact generations."""
+    if not isinstance(row, dict):
+        return "repository result must be an object"
+    for field in ("subject_key", "repository_url", "analysis_status", "expected_language",
+                  "expected_language_family_status", "git_mode_map_status", "partial_origin",
+                  "source_mode", "architecture_type"):
+        if row.get(field) is not None and not isinstance(row[field], str):
+            return f"{field} must be a string or null"
+    for field in ("metrics", "acquisition"):
+        if row.get(field) is not None and not isinstance(row[field], dict):
+            return f"{field} must be an object or null"
+    acquisition = row.get("acquisition") or {}
+    for field in ("commit_verification_status", "analyzed_commit_sha"):
+        if acquisition.get(field) is not None and not isinstance(acquisition[field], str):
+            return f"acquisition.{field} must be a string or null"
+    duration = row.get("repository_duration_seconds")
+    if duration is not None and (type(duration) not in (int, float) or duration < 0):
+        return "repository_duration_seconds must be a non-negative number or null"
+    metrics = row.get("metrics") or {}
+    for field in ("aggregate", "complexity", "by_language"):
+        if metrics.get(field) is not None and not isinstance(metrics[field], dict):
+            return f"metrics.{field} must be an object or null"
+    if any(not isinstance(value, dict) for value in (metrics.get("by_language") or {}).values()):
+        return "metrics.by_language entries must be objects"
+    for field in ("callable_records", "file_contributions"):
+        if metrics.get(field) is not None and not isinstance(metrics[field], list):
+            return f"metrics.{field} must be an array or null"
+    for field, value in (("errors", row.get("errors")),
+                         ("metrics.parser_diagnostics", metrics.get("parser_diagnostics")),
+                         ("metrics.recovered_parser_diagnostics", metrics.get("recovered_parser_diagnostics"))):
+        if value is not None and not isinstance(value, list):
+            return f"{field} must be an array or null"
+        if value and not all(isinstance(item, dict) for item in value):
+            return f"{field} entries must be objects"
+    for field, value in (metrics.get("aggregate") or {}).items():
+        # Preserve numeric representation for the type-sensitive projection.
+        # Metric comparison separately requires integer counts.
+        if field in CORE_FIELDS and value is not None and type(value) not in (int, float):
+            return f"metrics.aggregate.{field} must be a number or null"
+        if field.endswith("_status") and value is not None and not isinstance(value, str):
+            return f"metrics.aggregate.{field} must be a string or null"
+    complexity = metrics.get("complexity") or {}
+    for field in ("status", "cognitive_measurement_state"):
+        if complexity.get(field) is not None and not isinstance(complexity[field], str):
+            return f"metrics.complexity.{field} must be a string or null"
+    return None
 
 
 class ImmutableRunView:
@@ -213,23 +290,35 @@ class ImmutableRunView:
         )
         self._warnings: list[ProjectionWarning] = []
         self._errors: list[StructuralError] = []
+        self._repositories: tuple[Mapping[str, Any], ...] = ()
         self._eager_error_count = 0
         self._load_eager()
 
     # -- construction --------------------------------------------------------
 
     def _load_eager(self) -> None:
-        for relative in ("run_manifest.json", "run_status.json"):
+        for relative in DOCUMENT_ROOTS:
             try:
-                self.reader.document(relative)
+                document = self.reader.document(relative)
             except ArtifactStructureError as exc:
                 self._errors.append(exc.error)
-
-        for relative in ("environment.json", "analysis.json"):
-            try:
-                self.reader.document(relative)
-            except ArtifactStructureError as exc:
-                self._errors.append(exc.error)
+                continue
+            if relative == "analysis.json":
+                for index, row in enumerate(document):
+                    if problem := _result_shape_error(row):
+                        self._errors.append(StructuralError(
+                            StructuralErrorCode.SCHEMA_VIOLATION, relative,
+                            problem, location=f"$[{index}]",
+                        ))
+                        break
+                else:
+                    # Do not silently project an invalid population as a smaller one.
+                    self._repositories = tuple(map(MappingProxyType, document))
+            elif relative in ("run_manifest.json", "run_status.json"):
+                if problem := _header_shape_error(relative, document):
+                    self._errors.append(StructuralError(
+                        StructuralErrorCode.SCHEMA_VIOLATION, relative, problem,
+                    ))
 
         for relative in EAGER_TABLES:
             try:
@@ -289,15 +378,19 @@ class ImmutableRunView:
 
     @property
     def run_id(self) -> str | None:
-        return self.status.get("run_id") or self.manifest.get("run_id")
+        value = self.status.get("run_id") or self.manifest.get("run_id")
+        return value if isinstance(value, str) else None
 
     @property
     def declared_artifact_schema(self) -> str | None:
-        return self.manifest.get("artifact_schema_version")
+        # Only valid scalar types may select a tabular contract. Preserve the
+        # original value for the compatibility verdict, including corruption.
+        value = self.manifest.get("artifact_schema_version")
+        return value if isinstance(value, str) else None
 
     @cached_property
     def compatibility(self) -> CompatibilityVerdict:
-        return classify_artifact_schema(self.declared_artifact_schema)
+        return classify_artifact_schema(self.manifest.get("artifact_schema_version"))
 
     @cached_property
     def lifecycle(self) -> RunLifecycle:
@@ -314,7 +407,10 @@ class ImmutableRunView:
             self.reader._documents.get("run_manifest.json"),
             self.compatibility,
             structurally_valid=self._eager_error_count == 0,
-            interrupted_evidence=self._interrupted_evidence(),
+            interrupted_evidence=(
+                self.integrity_status in NONTERMINAL_RUN_STATUSES
+                and self._interrupted_evidence()
+            ),
         )
 
     def _interrupted_evidence(self) -> bool:
@@ -340,12 +436,15 @@ class ImmutableRunView:
     @property
     def repositories(self) -> tuple[Mapping[str, Any], ...]:
         """Authoritative finalized repository results, from ``analysis.json``."""
-        elements = self.reader._documents.get("analysis.json") or []
-        return tuple(MappingProxyType(item) for item in elements)
+        return self._repositories
 
     @cached_property
     def repositories_by_url(self) -> Mapping[str, Mapping[str, Any]]:
-        """Key-aligned access. Canonical URL is the repository key everywhere."""
+        """Locator-only lookup for callers that require one result per URL.
+
+        Use subject identity for current, mixed or local runs. Multiple
+        subjects can share an origin and a directory may have no URL.
+        """
         return MappingProxyType({
             str(item.get("repository_url")): item
             for item in self.repositories
@@ -431,67 +530,102 @@ class ImmutableRunView:
             return None
         return self.table("normalized_input.csv")
 
-    @cached_property
-    def contribution_container(self) -> Mapping[str, Any] | None:
-        if not self.reader.exists("contributions/container.json"):
-            return None
-        return MappingProxyType(self.reader.document("contributions/container.json"))
+    def _ledger_container(self, stem: str) -> Mapping[str, Any] | None:
+        """Check storage metadata before a partition can contribute a row."""
+        relative = f"{stem}/container.json"
+        try:
+            descriptor = self.reader.document(relative)
+        except ArtifactStructureError as exc:
+            if exc.code is StructuralErrorCode.ARTIFACT_MISSING:
+                return None
+            raise
 
-    def stream_contributions(self) -> Iterator[Mapping[str, Any]]:
-        """Stream the per-file contribution ledger from whichever container holds it.
+        def invalid(message: str) -> None:
+            raise_structural(StructuralErrorCode.SCHEMA_VIOLATION, relative, message)
 
-        Yields nothing when no ledger exists; callers must treat exact metric
-        reconciliation as ``not_evaluable`` in that case, never as zero.
-        """
+        parts = descriptor.get("partitions")
+        layout = descriptor.get("container_format")
+        if layout not in ("single_csv", "partitioned_csv") or descriptor.get("compression") is not None:
+            invalid("unsupported ledger container or compression")
+        if not isinstance(parts, list) or not parts or (layout == "single_csv" and len(parts) != 1):
+            invalid("ledger has an invalid partition list")
+
+        seen: set[str] = set()
+        total = 0
+        for index, part in enumerate(parts):
+            if not isinstance(part, dict):
+                invalid(f"partition {index} must be an object")
+            name = part.get("path")
+            pattern = rf"{stem}/[^/\\]+\.csv" if layout == "partitioned_csv" else rf"{stem}\.csv"
+            if not isinstance(name, str) or not re.fullmatch(pattern, name) or "\0" in name:
+                invalid(f"partition {index} is outside the {stem} ledger")
+            if os.path.normcase(name) in seen:
+                invalid(f"duplicate ledger partition {name!r}")
+            seen.add(os.path.normcase(name))
+            # A descriptor promising a missing file is damaged evidence even
+            # for consumers that do not need to stream any metric rows.
+            resolve_artifact(self.run_directory, name, strict_symlinks=self.reader.strict_symlinks)
+            count = part.get("row_count")
+            if type(count) is not int or count < 0:
+                invalid(f"partition {index} has an invalid row_count")
+            digest = part.get("sha256")
+            if digest is not None and (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+                invalid(f"partition {index} has an invalid SHA-256")
+            total += count
+        if type(descriptor.get("row_count")) is not int or descriptor["row_count"] != total:
+            invalid("container row_count does not match the sum of partition row counts")
+        return MappingProxyType(descriptor)
+
+    def _stream_ledger(
+        self, stem: str, container: Mapping[str, Any] | None,
+    ) -> Iterator[Mapping[str, Any]]:
         version = self.declared_artifact_schema
-        container = self.contribution_container
-        if container is not None:
-            for partition in container.get("partitions", ()):
-                path = partition.get("path")
-                if not path:
-                    continue
+        if container is None:
+            # Early runs could publish a CSV without a descriptor.
+            path = f"{stem}.csv"
+            if self.reader.exists(path):
                 for row in self.reader.stream_table(path, declared_version=version):
                     yield MappingProxyType(row)
             return
-        if self.reader.exists("contributions.csv"):
-            for row in self.reader.stream_table("contributions.csv", declared_version=version):
+        for part in container["partitions"]:
+            path = part["path"]
+            expected = part["row_count"]
+            count = 0
+            for row in self.reader.stream_table(
+                path, declared_version=version, expected_sha256=part.get("sha256"),
+            ):
+                count += 1
+                if count > expected:
+                    raise_structural(
+                        StructuralErrorCode.ROW_COUNT_EXCEEDED, path,
+                        f"more than the declared {expected} ledger rows",
+                    )
                 yield MappingProxyType(row)
+            if count != expected:
+                raise_structural(
+                    StructuralErrorCode.SCHEMA_VIOLATION, path,
+                    f"partition declares {expected} rows but contains {count}",
+                )
+
+    @cached_property
+    def contribution_container(self) -> Mapping[str, Any] | None:
+        return self._ledger_container("contributions")
+
+    def stream_contributions(self) -> Iterator[Mapping[str, Any]]:
+        """Yield per-file contributions. Absence of a ledger cannot establish zero."""
+        yield from self._stream_ledger("contributions", self.contribution_container)
 
     @property
     def has_contribution_ledger(self) -> bool:
-        return (
-            self.contribution_container is not None
-            or self.reader.exists("contributions.csv")
-        )
-
-    # -- per-callable complexity (Artifact Schema 1.9) -----------------------
+        return self.contribution_container is not None or self.reader.exists("contributions.csv")
 
     @cached_property
     def callable_container(self) -> Mapping[str, Any] | None:
-        if not self.reader.exists("callables/container.json"):
-            return None
-        return MappingProxyType(self.reader.document("callables/container.json"))
+        return self._ledger_container("callables")
 
     def stream_callables(self) -> Iterator[Mapping[str, Any]]:
-        """Stream per-callable complexity rows from whichever container holds them.
-
-        Yields nothing when no ledger exists. A caller must then treat callable
-        reconciliation as ``not_evaluable``, never as a measured zero -- which is
-        why the file-level status columns on the contribution ledger exist.
-        """
-        version = self.declared_artifact_schema
-        container = self.callable_container
-        if container is not None:
-            for partition in container.get("partitions", ()):
-                path = partition.get("path")
-                if not path:
-                    continue
-                for row in self.reader.stream_table(path, declared_version=version):
-                    yield MappingProxyType(row)
-            return
-        if self.reader.exists("callables.csv"):
-            for row in self.reader.stream_table("callables.csv", declared_version=version):
-                yield MappingProxyType(row)
+        """Stream per-callable complexity, checking each partition on exhaustion."""
+        yield from self._stream_ledger("callables", self.callable_container)
 
     @property
     def has_callable_artifact(self) -> bool:
@@ -524,15 +658,22 @@ class ImmutableRunView:
         pre-1.11 bundle that predates the concept entirely. Neither means
         ``ADEQUATE``, and neither may be adapted into one.
         """
-        if not self.reader.exists("benchmark_qualification.json"):
-            return None
+        relative = "benchmark_qualification.json"
         try:
-            return MappingProxyType(
-                self.reader.document("benchmark_qualification.json")
-            )
+            document = self.reader.document(relative)
         except ArtifactStructureError as exc:
+            if (exc.code is StructuralErrorCode.ARTIFACT_MISSING
+                    and self.qualification_mode != "benchmark_qualified"):
+                return None
             self._errors.append(exc.error)
             return None
+        from .schema_store import validate_document
+
+        problems = validate_document("benchmark_qualification", document, relative)
+        if problems:
+            self._errors.extend(problems)
+            return None
+        return MappingProxyType(document)
 
     @property
     def qualification_mode(self) -> str:

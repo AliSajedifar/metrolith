@@ -1,8 +1,8 @@
 {
-  "artifact_schema_version": "1.12.0",
+  "artifact_schema_version": "1.13.0",
   "description": "Frozen schema byte identities. Artifact Schema 1.5.0 is immutable (decision D-6); any change here means a new declared version, never an in-place edit.",
-  "inventory_schema_version": "1.7.0",
-  "note": "Extended for Policy v2 and `archlens check`. Two NEW files were registered -- policy_document-2.0 (an input contract) and check_result-1.0 (a derived output) -- and no previously frozen file's bytes changed under an unchanged name. Policy v1's policy_document-1.0 and policy_result-1.0 are untouched and keep their recorded digests. Duplication DP1 added policy_document-2.2 and check_result-1.2; Baseline/Ratchet BR4 added check_result-1.3. Final Hardening Sprint 2 additively registers check_result-1.4 and trusted_evidence_receipt-1.0, renaming the unchanged 1.3 row to check_result_output_1_3_historical. Final Hardening Sprint 3 additively registers the first ratchet_baseline-1.0 schema. Product Foundations additively registers Artifact Schema 1.12 evaluator-provenance documents and renames the unchanged predecessors to historical rows. Every predecessor keeps its bytes and recorded digest -- rows are RENAMED, never recomputed.",
+  "inventory_schema_version": "1.8.0",
+  "note": "Extended for Policy v2 and `archlens check`. Two NEW files were registered -- policy_document-2.0 (an input contract) and check_result-1.0 (a derived output) -- and no previously frozen file's bytes changed under an unchanged name. Policy v1's policy_document-1.0 and policy_result-1.0 are untouched and keep their recorded digests. Duplication DP1 added policy_document-2.2 and check_result-1.2; Baseline/Ratchet BR4 added check_result-1.3. Final Hardening Sprint 2 additively registers check_result-1.4 and trusted_evidence_receipt-1.0, renaming the unchanged 1.3 row to check_result_output_1_3_historical. Final Hardening Sprint 3 additively registers the first ratchet_baseline-1.0 schema. Product Foundations additively registers Artifact Schema 1.12 evaluator-provenance documents and renames the unchanged predecessors to historical rows. Every predecessor keeps its bytes and recorded digest -- rows are RENAMED, never recomputed. The quality audit adds explain 1.4, performance 1.1 and reproduction 1.2 while preserving every previous schema and digest. Artifact Schema 1.13 adds normalized input, contribution and retry row contracts for Git revision identifiers. All three predecessor files retain their original bytes. Inventory 1.8 records unknown language and file size in the supported cases. Inventory 1.7 retains its original bytes.",
   "recorded_at": "2026-08-25",
   "schemas": {
     "analysis": {
@@ -75,16 +75,6 @@
       "format_version": "1.4.0",
       "sha256": "f23f76d77d28113d79df5b7125cfd790d0034e3094e51f8e1fb01b955efed867"
     },
-    "check_result_output_1_3_historical": {
-      "filename": "check_result-1.3.schema.json",
-      "format_version": "1.3.0",
-      "sha256": "e5e64a6eec12b12af495df1bc18bff46a13d0b187df6fe2b264b848043f43eb9"
-    },
-    "check_result_output_1_2_historical": {
-      "filename": "check_result-1.2.schema.json",
-      "format_version": "1.2.0",
-      "sha256": "e0b95f269c86f42933ac387ed1e22e471d5b50d3c3d06d3a0f3dbd373ecb8cc0"
-    },
     "check_result_output_1_0_historical": {
       "filename": "check_result-1.0.schema.json",
       "format_version": "1.0.0",
@@ -94,6 +84,16 @@
       "filename": "check_result-1.1.schema.json",
       "format_version": "1.1.0",
       "sha256": "2dd6bfe87eeb44650c8386f4557edc1c7ad5f0ace891b636e4ebdb6c57952dca"
+    },
+    "check_result_output_1_2_historical": {
+      "filename": "check_result-1.2.schema.json",
+      "format_version": "1.2.0",
+      "sha256": "e0b95f269c86f42933ac387ed1e22e471d5b50d3c3d06d3a0f3dbd373ecb8cc0"
+    },
+    "check_result_output_1_3_historical": {
+      "filename": "check_result-1.3.schema.json",
+      "format_version": "1.3.0",
+      "sha256": "e5e64a6eec12b12af495df1bc18bff46a13d0b187df6fe2b264b848043f43eb9"
     },
     "compare_output": {
       "filename": "compare_output-1.1.schema.json",
@@ -111,9 +111,9 @@
       "sha256": "4ec488af2e862323ee97a82c830711ca280af90e39c3d3cee9fb5575f093cb30"
     },
     "contribution_row": {
-      "filename": "contribution_row-1.9.schema.json",
-      "format_version": "1.9.0",
-      "sha256": "a83e8e6b232ec4e9922aaed6f086125f3843322e80d611657d0367a246bfe65f"
+      "filename": "contribution_row-1.13.schema.json",
+      "format_version": "1.13.0",
+      "sha256": "a2af3e594b968f9e4e1707018f5982b3572402750fa94f3dee4924830aa108fe"
     },
     "contribution_row_1_5_historical": {
       "filename": "contribution_row-1.5.schema.json",
@@ -124,6 +124,11 @@
       "filename": "contribution_row-1.7.schema.json",
       "format_version": "1.7.0",
       "sha256": "bcfd4c5c7640d469d50e28f3beda388cfe1c51fd6f24fec1807582e2f3b25f18"
+    },
+    "contribution_row_1_9_historical": {
+      "filename": "contribution_row-1.9.schema.json",
+      "format_version": "1.9.0",
+      "sha256": "a83e8e6b232ec4e9922aaed6f086125f3843322e80d611657d0367a246bfe65f"
     },
     "environment": {
       "filename": "environment-1.12.schema.json",
@@ -146,9 +151,9 @@
       "sha256": "cbfc97ab66d0a0c734785d7ae66c8131c6c4680d9fa8e1a523099533f915970d"
     },
     "explain_output": {
-      "filename": "explain_output-1.3.schema.json",
-      "format_version": "1.3.0",
-      "sha256": "45a62d22bbf06c79f6e825c93628c9bf2725d3ace6555a078c4dade826fdd063"
+      "filename": "explain_output-1.4.schema.json",
+      "format_version": "1.4.0",
+      "sha256": "336de69b204392d24346e2dca0fa7653d24b806829eab9f710c35a115e711baa"
     },
     "explain_output_1_0_historical": {
       "filename": "explain_output-1.0.schema.json",
@@ -165,15 +170,25 @@
       "format_version": "1.2.0",
       "sha256": "c6c91fa584ed9158340e8fc03604b78a104a256f96686473c530b3bd641e33e2"
     },
+    "explain_output_1_3_historical": {
+      "filename": "explain_output-1.3.schema.json",
+      "format_version": "1.3.0",
+      "sha256": "45a62d22bbf06c79f6e825c93628c9bf2725d3ace6555a078c4dade826fdd063"
+    },
     "file_inventory": {
-      "filename": "file_inventory-1.7.schema.json",
-      "format_version": "1.7.0",
-      "sha256": "12c105510da5024fc4c243f8f1bc2b97c330d44c8ffbc94f1a288047bce17cdd"
+      "filename": "file_inventory-1.8.schema.json",
+      "format_version": "1.8.0",
+      "sha256": "f389b941562cb463ac358bea75148562630600577bd148ea283f065e78ae796c"
     },
     "file_inventory_1_6_historical": {
       "filename": "file_inventory-1.6.schema.json",
       "format_version": "1.6.0",
       "sha256": "d568ee071eb6093a0bb371d30f5cc6da461a34e66ae129a783f89093a8cffd04"
+    },
+    "file_inventory_1_7_historical": {
+      "filename": "file_inventory-1.7.schema.json",
+      "format_version": "1.7.0",
+      "sha256": "12c105510da5024fc4c243f8f1bc2b97c330d44c8ffbc94f1a288047bce17cdd"
     },
     "frozen_input_row": {
       "filename": "frozen_input_row-1.5.schema.json",
@@ -201,16 +216,26 @@
       "sha256": "92437c676b46522b4c2f24fc7d65d84093b41047f449602c69eb211d884ebeef"
     },
     "normalized_input_row": {
-      "filename": "normalized_input_row-1.7.schema.json",
-      "format_version": "1.7.0",
-      "sha256": "81bd17e8de898a7bba7a5ef8789ede84a7e8dc1655d86fc1137d9bb5af9a3768"
+      "filename": "normalized_input_row-1.13.schema.json",
+      "format_version": "1.13.0",
+      "sha256": "b82345c35bfba0bb41456b9f99b6d38d69e3779331955f96c0e0dec7b4b81af2"
     },
     "normalized_input_row_1_5_historical": {
       "filename": "normalized_input_row-1.5.schema.json",
       "format_version": "1.5.0",
       "sha256": "f5f33ea0b0bb7ce541af414f029f4078717237eb2aeb11e5835efd03b686dc4e"
     },
+    "normalized_input_row_1_7_historical": {
+      "filename": "normalized_input_row-1.7.schema.json",
+      "format_version": "1.7.0",
+      "sha256": "81bd17e8de898a7bba7a5ef8789ede84a7e8dc1655d86fc1137d9bb5af9a3768"
+    },
     "performance_profile": {
+      "filename": "performance_profile-1.1.schema.json",
+      "format_version": "1.1.0",
+      "sha256": "a2456e4814e775434270e64d670eb471962ce1a260e9c27d2f033e9227c13e8a"
+    },
+    "performance_profile_1_0_historical": {
       "filename": "performance_profile-1.0.schema.json",
       "format_version": "1.0.0",
       "sha256": "906ec133406870e3fe8b51f9f5b2dc0e7f5b83b2b99b2ec4948e63b64ef0119e"
@@ -239,6 +264,11 @@
       "filename": "policy_result-1.0.schema.json",
       "format_version": "1.0.0",
       "sha256": "baacbc65a676f1983fdd28ddce9a5d83db01a7ebed406b88ee9baf1a5ec51116"
+    },
+    "ratchet_baseline": {
+      "filename": "ratchet_baseline-1.0.schema.json",
+      "format_version": "1.0.0",
+      "sha256": "3009d80982ca51f973b8909513d2ab2ef7e016c5efe2fa5acb9e4ece7d8a24d1"
     },
     "recoveries_row": {
       "filename": "recoveries_row-1.8.schema.json",
@@ -291,16 +321,26 @@
       "sha256": "23f5d4cb175e412c833f7ebd5b319458abd7958a64738542b41393a65e374385"
     },
     "reproduction_output": {
-      "filename": "reproduction_output-1.1.schema.json",
-      "format_version": "1.1.0",
-      "sha256": "9662fd0f7011d91f1b3a0a743a68a45f53d9c1eb6272fba7eca7269c3a6fc5c6"
+      "filename": "reproduction_output-1.2.schema.json",
+      "format_version": "1.2.0",
+      "sha256": "514281b35983a23ec658502433d64e396602e7b3090df1cfa268e8fa005d4ec8"
     },
     "reproduction_output_1_0_historical": {
       "filename": "reproduction_output-1.0.schema.json",
       "format_version": "1.0.0",
       "sha256": "4323c679c313075ac7badb02ad717a095dea4edbf15a1d58b9accfa6207933dc"
     },
+    "reproduction_output_1_1_historical": {
+      "filename": "reproduction_output-1.1.schema.json",
+      "format_version": "1.1.0",
+      "sha256": "9662fd0f7011d91f1b3a0a743a68a45f53d9c1eb6272fba7eca7269c3a6fc5c6"
+    },
     "retry_input_row": {
+      "filename": "retry_input_row-1.13.schema.json",
+      "format_version": "1.13.0",
+      "sha256": "5c178b09487d56806e5403d2452ac93934e82781871442c7c713d7d02ebc6d80"
+    },
+    "retry_input_row_1_5_historical": {
       "filename": "retry_input_row-1.5.schema.json",
       "format_version": "1.5.0",
       "sha256": "748526c65b1662431b8731057d667015d926d2ebd5f168e4d2c147147320263d"
@@ -309,11 +349,6 @@
       "filename": "revision_diff-1.2.schema.json",
       "format_version": "1.2.0",
       "sha256": "511ee2a897cdd49f965941b2a8483a703c3734f6bc7045c104b8557f84a7acd0"
-    },
-    "ratchet_baseline": {
-      "filename": "ratchet_baseline-1.0.schema.json",
-      "format_version": "1.0.0",
-      "sha256": "3009d80982ca51f973b8909513d2ab2ef7e016c5efe2fa5acb9e4ece7d8a24d1"
     },
     "revision_diff_output_1_0_historical": {
       "filename": "revision_diff-1.0.schema.json",
@@ -330,15 +365,15 @@
       "format_version": "1.12.0",
       "sha256": "fbd78b89240160cb241c46f066e2c11e305fb82f54dfc1c98daae0160597be4a"
     },
-    "run_manifest_1_11_historical": {
-      "filename": "run_manifest-1.11.schema.json",
-      "format_version": "1.11.0",
-      "sha256": "0d46a11a34f78859e816ac49954ebb6bc83073f4a2496077ca582f3b0de3c96e"
-    },
     "run_manifest_1_10_historical": {
       "filename": "run_manifest-1.10.schema.json",
       "format_version": "1.10.0",
       "sha256": "bee281cbc6f662415f52d010a4cb6cab9cad59804859e43fad44d2eafeadccae"
+    },
+    "run_manifest_1_11_historical": {
+      "filename": "run_manifest-1.11.schema.json",
+      "format_version": "1.11.0",
+      "sha256": "0d46a11a34f78859e816ac49954ebb6bc83073f4a2496077ca582f3b0de3c96e"
     },
     "run_manifest_1_5_historical": {
       "filename": "run_manifest-1.5.schema.json",

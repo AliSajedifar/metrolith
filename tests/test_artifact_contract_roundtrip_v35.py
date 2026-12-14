@@ -31,7 +31,7 @@ from unittest.mock import patch
 
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from validation.artifact_io.compatibility import RunLifecycle
 from validation.artifact_io.contracts import TABULAR_ARTIFACTS, contract_for
 from validation.artifact_io.reader import open_run
@@ -97,7 +97,7 @@ class ArtifactContractRoundTripTests(unittest.TestCase):
         )
         with (
             patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             summary = run_benchmark(
                 [self._input_csv(expected_language)],

@@ -41,7 +41,7 @@ from modules.benchmark_qualification import (
     reconcile,
 )
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig, QUALIFICATION_PROFILE
+from modules.config import PROGRAM_VERSION, AnalysisConfig, QUALIFICATION_PROFILE
 from validation.artifact_io.schema_store import validate_document
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -707,7 +707,7 @@ class QualifiedRunTests(unittest.TestCase):
 
         with (
             patch("modules.benchmark_runner.acquire_repository", acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             summary = run_benchmark(
                 [source_csv], config, "offline",
@@ -920,15 +920,13 @@ class QualifiedRunTests(unittest.TestCase):
 class HistoricalCompatibilityTests(unittest.TestCase):
     """Artifact 1.10 stays readable and stays unqualified."""
 
-    def test_1_10_through_1_12_are_supported_and_1_12_is_native(self):
+    def test_qualification_readers_accept_current_and_previous_measurements(self):
         from validation.artifact_io.compatibility import (
-            NATIVE_ARTIFACT_SCHEMA,
             CompatibilityState,
             classify_artifact_schema,
         )
 
-        self.assertEqual(NATIVE_ARTIFACT_SCHEMA, (1, 12, 0))
-        for declared in ("1.12.0", "1.11.0", "1.10.0", "1.9.0"):
+        for declared in ("1.13.0", "1.12.0", "1.11.0", "1.10.0", "1.9.0"):
             with self.subTest(declared=declared):
                 self.assertIs(
                     classify_artifact_schema(declared).state,
@@ -965,16 +963,22 @@ class HistoricalCompatibilityTests(unittest.TestCase):
         self.assertEqual(SCHEMA_REGISTRY["analysis"][1], "1.10.0")
         self.assertEqual(SCHEMA_REGISTRY["repository_document"][1], "1.10.0")
 
-    def test_frozen_contracts_are_unchanged(self):
+    def test_measurement_contracts_are_unchanged_and_inventory_is_paired(self):
         from modules.config import (
+            ARTIFACT_SCHEMA_VERSION,
             COMPLEXITY_CONTRACT_VERSION,
             INVENTORY_SCHEMA_VERSION,
             METRIC_CONTRACT_VERSION,
         )
+        from validation.artifact_io.compatibility import classify_artifact_schema
+        from validation.artifact_io.schema_store import schema_name_for, schema_version
 
         self.assertEqual(METRIC_CONTRACT_VERSION, "3.0.0")
         self.assertEqual(COMPLEXITY_CONTRACT_VERSION, "2.0.0")
-        self.assertEqual(INVENTORY_SCHEMA_VERSION, "1.7.0")
+        current = classify_artifact_schema(ARTIFACT_SCHEMA_VERSION)
+        self.assertEqual(current.expected_inventory_schema, INVENTORY_SCHEMA_VERSION)
+        self.assertEqual(schema_version("file_inventory"), INVENTORY_SCHEMA_VERSION)
+        self.assertEqual(schema_version(schema_name_for("file_inventory", "1.12.0")), "1.7.0")
 
 
 class PackagingTests(unittest.TestCase):

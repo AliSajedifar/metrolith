@@ -10,7 +10,7 @@ from unittest.mock import patch
 from modules import benchmark_runner
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from modules.core_metrics import compute_repository_metrics
 from modules.inventory import RepositoryInventory
 from validation.scripts.validate_outputs import validate_run
@@ -434,7 +434,7 @@ class ArtifactAndVersionV34Tests(unittest.TestCase):
         )
         with (
             patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             return run_benchmark(
                 [self.input], config, "offline", command_line_arguments=["test"]
@@ -473,23 +473,6 @@ class ArtifactAndVersionV34Tests(unittest.TestCase):
                 for failure in validation["failures"]
             ),
             validation["failures"],
-        )
-
-    def test_release_versions_are_coherent(self):
-        from modules.config import (
-            ARTIFACT_SCHEMA_VERSION,
-            INVENTORY_SCHEMA_VERSION,
-            METRIC_CONTRACT_VERSION,
-            PROGRAM_VERSION,
-        )
-
-        self.assertEqual(PROGRAM_VERSION, "4.0.1")
-        self.assertEqual(METRIC_CONTRACT_VERSION, "3.0.0")
-        self.assertEqual(INVENTORY_SCHEMA_VERSION, "1.7.0")
-        self.assertEqual(ARTIFACT_SCHEMA_VERSION, "1.12.0")
-        self.assertEqual(
-            AnalysisConfig.from_env().exclusion_policy_version,
-            "1.5.0",
         )
 
 

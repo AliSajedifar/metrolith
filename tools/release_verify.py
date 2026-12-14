@@ -12,13 +12,13 @@ import argparse
 import codecs
 import gzip
 import hashlib
-import io
 import importlib.metadata
 import json
 import os
 import platform
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -58,6 +58,10 @@ CLI_COMMANDS = (
     "hotspots",
     "duplication",
     "changed",
+    "evolution",
+    "sensitivity",
+    "backtest",
+    "lineage",
     "dossier",
     "trust",
 )
@@ -71,9 +75,14 @@ FOCUSED_HARDENING_TESTS = (
     "tests/test_release_verification.py",
     "tests/test_release_documentation.py",
     "tests/test_final_release_hardening.py",
-    "tests/test_github_action.py",
+    # Keep the preflight fast. The full suite below runs every action
+    # integration and builds the installed policy wheel once.
+    "tests/test_github_action.py::ActionMetadataTests",
+    "tests/test_github_action.py::StaticSecurityGuardTests",
     "tests/test_protected_workflow_closure.py",
-    "tests/test_packaging_v33.py",
+    "tests/test_packaging_v33.py::PackagingDiagnosticsTests",
+    "tests/test_pypi_preparation.py",
+    "tests/test_pypi_patch_release.py",
 )
 
 # These are intentionally outside this local, read-only campaign. Keeping them
@@ -312,8 +321,18 @@ def repository_state(repository: Path) -> dict[str, Any]:
     }
 
 
-def _base_environment() -> dict[str, str]:
+def verification_environment() -> dict[str, str]:
+    """Keep local test filters and plugins out of the release evidence."""
     environment = os.environ.copy()
+    # In particular, --collect-only can return success without running a test.
+    for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONOPTIMIZE"):
+        environment.pop(key, None)
+    environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+    return environment
+
+
+def _base_environment() -> dict[str, str]:
+    environment = verification_environment()
     environment["PYTHONDONTWRITEBYTECODE"] = "1"
     environment["PYTHONHASHSEED"] = "0"
     # Machine-readable subprocesses carry reviewed Unicode path cases. Do not
@@ -348,54 +367,69 @@ def _extract_tar(archive: Path, destination: Path) -> None:
         handle.extractall(destination, filter="data")
 
 
-def _normalize_gzip_archive(archive: Path, *, mtime: int) -> None:
-    """Rewrite a generated gzip container with stable header metadata."""
-    payload = gzip.decompress(archive.read_bytes())
-    normalized = archive.with_name(f"{archive.name}.normalized")
-    with normalized.open("wb") as raw:
-        with gzip.GzipFile(
-            filename="",
-            mode="wb",
-            compresslevel=9,
-            fileobj=raw,
-            mtime=mtime,
-        ) as encoded:
-            encoded.write(payload)
-    os.replace(normalized, archive)
+def archive_digests(archive: tarfile.TarFile) -> dict[str, str]:
+    """Hash regular members in archive order without retaining their payloads."""
+    digests = {}
+    for member in archive:
+        if member.isdir():
+            continue
+        if not member.isfile() or member.name in digests:
+            raise VerificationFailure(f"unexpected or repeated archive member: {member.name}")
+        stream = archive.extractfile(member)
+        if stream is None:
+            raise VerificationFailure(f"cannot read archive member: {member.name}")
+        with stream:
+            if member.size <= 64 * 1024:
+                # Most members are tiny source files. Avoid a full streaming buffer for each.
+                digest = hashlib.sha256(stream.read())
+            else:
+                digest = hashlib.file_digest(stream, "sha256")
+            digests[member.name] = digest.hexdigest()
+    return digests
 
 
 def _normalize_sdist_archive(archive: Path, *, mtime: int) -> None:
-    """Canonicalize tar metadata and gzip metadata without changing file bytes."""
-    entries: list[tuple[tarfile.TarInfo, bytes | None]] = []
-    with tarfile.open(archive, "r:gz") as source:
-        for member in source.getmembers():
-            extracted = source.extractfile(member) if member.isfile() else None
-            payload = extracted.read() if extracted is not None else None
-            member.mtime = mtime
-            member.uid = 0
-            member.gid = 0
-            member.uname = ""
-            member.gname = ""
-            member.devmajor = 0
-            member.devminor = 0
-            member.pax_headers = {}
-            entries.append((member, payload))
+    """Canonicalize member order, owners and timestamps with bounded memory."""
+    # Sorting a compressed input can otherwise cause repeated decompression.
+    # Keep one seekable tar on disk and stream each member into the new gzip.
+    with tempfile.TemporaryDirectory(dir=archive.parent) as directory:
+        raw = Path(directory) / "source.tar"
+        result = Path(directory) / "normalized.tar.gz"
+        with gzip.open(archive, "rb") as zipped, raw.open("wb") as plain:
+            shutil.copyfileobj(zipped, plain, length=1024 * 1024)
 
-    tar_payload = io.BytesIO()
-    with tarfile.open(fileobj=tar_payload, mode="w", format=tarfile.PAX_FORMAT) as target:
-        for member, payload in sorted(entries, key=lambda item: item[0].name):
-            target.addfile(
-                member,
-                io.BytesIO(payload) if payload is not None else None,
-            )
+        with (
+            tarfile.open(raw, "r:") as source,
+            result.open("wb") as output,
+            gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=mtime) as compressed,
+            tarfile.open(fileobj=compressed, mode="w", format=tarfile.PAX_FORMAT) as target,
+        ):
+            previous = None
+            for member in sorted(source, key=lambda item: item.name):
+                if member.name == previous or not (member.isfile() or member.isdir()):
+                    raise VerificationFailure(f"unexpected or repeated sdist member: {member.name}")
+                previous = member.name
+                member.mtime = mtime
+                member.uid = member.gid = member.devmajor = member.devminor = 0
+                member.uname = member.gname = ""
+                member.pax_headers = {}
+                if member.isdir():
+                    target.addfile(member)
+                else:
+                    payload = source.extractfile(member)
+                    if payload is None:
+                        raise VerificationFailure(f"cannot read sdist member: {member.name}")
+                    with payload:
+                        target.addfile(member, payload)
 
-    archive.write_bytes(gzip.compress(tar_payload.getvalue(), compresslevel=9, mtime=mtime))
+        os.replace(result, archive)
 
 
 def _program_python_sources(source: Path) -> list[Path]:
     """Python program files, excluding intentionally malformed research data."""
-    files = [source / "pipeline.py"]
-    files.extend((source / "modules").rglob("*.py"))
+    files = [source / "pipeline.py", source / "archlens_json.py"]
+    for relative in ("modules", "tools", ".github/actions", "validation/differential/reference"):
+        files.extend((source / relative).rglob("*.py"))
     for relative in (
         "config",
         "examples",
@@ -404,6 +438,7 @@ def _program_python_sources(source: Path) -> list[Path]:
         "validation/artifact_io",
         "validation/resources",
         "validation/conformance",
+        "validation/differential",
     ):
         files.extend((source / relative).glob("*.py"))
     return sorted(path for path in files if path.is_file())
@@ -644,7 +679,11 @@ class ReleaseVerifier:
             env=_base_environment(),
             echo_output=True,
         )
-        return {"files": list(FOCUSED_HARDENING_TESTS), **_summary(completed)}
+        return {
+            "files": list(dict.fromkeys(item.partition("::")[0] for item in FOCUSED_HARDENING_TESTS)),
+            "selectors": list(FOCUSED_HARDENING_TESTS),
+            **_summary(completed),
+        }
 
     def verify_commit_delta(self) -> dict[str, Any]:
         committed = run_command(
@@ -667,11 +706,12 @@ class ReleaseVerifier:
             cwd=self.repository,
         )
         tracked = sorted(item for item in listing.stdout.split("\0") if item)
+        digests = {name: _sha256(self.repository / name) for name in tracked}
         manifest = hashlib.sha256()
-        for relative in tracked:
+        for relative, digest in digests.items():
             manifest.update(relative.encode("utf-8"))
             manifest.update(b"\0")
-            manifest.update(_sha256(self.repository / relative).encode("ascii"))
+            manifest.update(digest.encode("ascii"))
             manifest.update(b"\n")
 
         archive_path = temporary / "reconciliation-source.tar"
@@ -680,19 +720,21 @@ class ReleaseVerifier:
             cwd=self.repository,
         )
         with tarfile.open(archive_path, "r:") as archive:
-            archived = sorted(member.name for member in archive.getmembers() if member.isfile())
+            archived = archive_digests(archive)
         missing = sorted(set(tracked) - set(archived))
         unexpected = sorted(set(archived) - set(tracked))
-        if missing or unexpected:
+        changed = sorted(name for name in digests.keys() & archived.keys() if digests[name] != archived[name])
+        if missing or unexpected or changed:
             raise VerificationFailure(
                 f"source archive reconciliation failed: missing={missing}, "
-                f"unexpected={unexpected}"
+                f"unexpected={unexpected}, changed={changed}"
             )
         return {
             "tracked_file_count": len(tracked),
             "archived_file_count": len(archived),
             "missing_count": len(missing),
             "unexpected_count": len(unexpected),
+            "changed_count": len(changed),
             "source_manifest_sha256": manifest.hexdigest(),
         }
 
@@ -708,13 +750,18 @@ class ReleaseVerifier:
         program_sources = _program_python_sources(source)
         if not program_sources:
             raise VerificationFailure("compileall found no Python program sources")
+        # A long checkout path and one absolute argument per module can exhaust
+        # the Windows process command-line limit. Use compileall's file list.
+        listing = temporary / "compile-sources.txt"
+        listing.write_text("".join(f"{path}\n" for path in program_sources), encoding="utf-8")
         completed = run_command(
             (
                 sys.executable,
                 "-m",
                 "compileall",
                 "-q",
-                *(str(path) for path in program_sources),
+                "-i",
+                str(listing),
             ),
             cwd=temporary,
             env=_base_environment(),

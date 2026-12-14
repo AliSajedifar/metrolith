@@ -14,6 +14,7 @@ import importlib.metadata
 import platform
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Callable
 
 from modules.inventory import FileRecord
@@ -126,6 +127,15 @@ def validate_parser_initialization() -> dict[str, str]:
     return ParserRegistry().validate()
 
 
+@lru_cache(maxsize=len(GRAMMAR_IDENTITIES))
+def _grammar_version(package: str) -> str | None:
+    """Grammar packages are loaded for the life of this interpreter."""
+    try:
+        return importlib.metadata.version(package)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 def grammar_identity(language: str | None, extension: str) -> dict[str, str | None]:
     if language == "Python":
         return {
@@ -136,26 +146,26 @@ def grammar_identity(language: str | None, extension: str) -> dict[str, str | No
         }
     key = "TSX" if language == "TypeScript" and extension == ".tsx" else language
     grammar, package = GRAMMAR_IDENTITIES.get(key or "", (None, None))
-    version = None
-    if package:
-        try:
-            version = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:
-            pass
     return {
         "parser_implementation": "tree-sitter" if package else None,
         "selected_grammar": grammar,
         "grammar_package": package,
-        "grammar_version": version,
+        "grammar_version": _grammar_version(package) if package else None,
     }
 
 
 def malformed_counts(root: Any) -> tuple[int, int]:
-    malformed = [node for node in _iter_all_nodes(root) if _node_is_malformed(node)]
-    return (
-        sum(node.type == "ERROR" and not node.is_missing for node in malformed),
-        sum(bool(node.is_missing) for node in malformed),
-    )
+    # Tree-sitter propagates error recovery and missing nodes to ancestors.
+    # Keep the explicit walk for damaged trees and adapters without that flag.
+    if getattr(root, "has_error", True) is False and not _node_is_malformed(root):
+        return 0, 0
+    errors = missing = 0
+    for node in _iter_all_nodes(root):
+        if getattr(node, "is_missing", False):
+            missing += 1
+        elif node.type == "ERROR":
+            errors += 1
+    return errors, missing
 
 
 def successfully_parsed_byte_coverage(root: Any, source_length: int) -> int:
@@ -606,7 +616,7 @@ def parser_compatible_source(record: FileRecord, source: bytes) -> bytes:
 
 
 def _newline_offsets(source: bytes) -> tuple[int, ...]:
-    return tuple(index for index, value in enumerate(source) if value in {10, 13})
+    return tuple(match.start() for match in re.finditer(rb"[\r\n]", source))
 
 
 @dataclass(frozen=True, slots=True)
@@ -663,8 +673,6 @@ class SelectedSyntax:
 
 
 def _mapping(record: FileRecord, parser_source: bytes, selected_source: bytes) -> SourceMapping:
-    starts = [0]
-    starts.extend(index + 1 for index, value in enumerate(selected_source) if value == 10)
     return SourceMapping(
         parser_byte_offset_adjustment=record.parser_byte_offset_adjustment,
         offsets_map_directly_to_original_bytes=(
@@ -676,10 +684,12 @@ def _mapping(record: FileRecord, parser_source: bytes, selected_source: bytes) -
         parser_byte_length=len(parser_source),
         selected_byte_length=len(selected_source),
         newline_positions_preserved=(
-            len(selected_source) == len(parser_source)
-            and _newline_offsets(selected_source) == _newline_offsets(parser_source)
+            selected_source is parser_source or (
+                len(selected_source) == len(parser_source)
+                and _newline_offsets(selected_source) == _newline_offsets(parser_source)
+            )
         ),
-        selected_line_starts=tuple(starts),
+        selected_line_starts=(0, *(m.end() for m in re.finditer(rb"\n", selected_source))),
     )
 
 

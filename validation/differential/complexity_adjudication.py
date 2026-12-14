@@ -26,7 +26,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping
 
 from validation.differential import records
 from validation.differential.complexity_layer2 import (
@@ -38,7 +38,6 @@ from validation.differential.complexity_layer2 import (
     CAUSE_PARSER_LIMITATION,
     CAUSE_REFERENCE_TOOL_LIMITATION,
     TIER_EXTERNAL,
-    TIER_PRIMARY,
 )
 
 

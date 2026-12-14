@@ -1,5 +1,6 @@
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -27,7 +28,9 @@ class RepositoryAcquisitionV2Tests(unittest.TestCase):
         self._git("init", "-b", "main", cwd=self.source)
         self._git("config", "user.email", "tests@example.com", cwd=self.source)
         self._git("config", "user.name", "Tests", cwd=self.source)
-        (self.source / "app.py").write_text("value = 1\n", encoding="utf-8")
+        # A later test introduces an LF rule after the first commit. Keep
+        # this control clean even with core.autocrlf disabled on Windows.
+        (self.source / "app.py").write_bytes(b"value = 1\n")
         self._git("add", "app.py", cwd=self.source)
         self._git("commit", "-m", "first", cwd=self.source)
         self.first = self._git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
@@ -168,7 +171,7 @@ class RepositoryAcquisitionV2Tests(unittest.TestCase):
         media.write_bytes(b"binary\x00payload\r\nwith\r\nlines")
         self._git("add", "docs/BDD_video.mp4", cwd=self.source)
         self._git("commit", "-m", "add binary before attributes", cwd=self.source)
-        (self.source / ".gitattributes").write_text("* text eol=lf\n", encoding="utf-8")
+        (self.source / ".gitattributes").write_bytes(b"* text eol=lf\n")
         self._git("add", ".gitattributes", cwd=self.source)
         self._git("commit", "-m", "mark existing binary as text", cwd=self.source)
         head = self._git("rev-parse", "HEAD", cwd=self.source).stdout.strip()
@@ -178,7 +181,7 @@ class RepositoryAcquisitionV2Tests(unittest.TestCase):
             with acquire_repository(self._spec(head), self.config, "offline"):
                 pass
         self.assertEqual(caught.exception.error_type, "checkout_not_clean")
-        dirty = caught.exception.diagnostics["dirty_files"][0]
+        dirty, = caught.exception.diagnostics["dirty_files"]
         self.assertEqual(dirty["path"], "docs/BDD_video.mp4")
         self.assertTrue(dirty["line_ending_normalization_suspected"])
 
@@ -283,11 +286,34 @@ class RepositoryAcquisitionV2Tests(unittest.TestCase):
             128, ["git", "fetch"], stderr="fatal: early EOF\nremote end hung up unexpectedly"
         )
         success = subprocess.CompletedProcess(["git", "fetch"], 0, "ok", "")
+        # Schedule the first reporter only after the second attempt starts.
+        # Its cancellation event must still belong to the failed attempt.
+        pending = []
+        self.config.heartbeat_interval_seconds = 1
+
+        class DeferredReporter(threading.Thread):
+            def start(self):
+                pending.append(self)
+
+            def join(self, timeout=None):
+                pass
+
+        def attempt(*args, **kwargs):
+            if len(pending) == 1:
+                raise failure
+            pending[0].run()
+            return success
+
+        def progress(message):
+            self.assertIn("retry 2/3", message)
+
         with (
-            patch("modules.acquisition.subprocess.run", side_effect=[failure, success]) as run,
+            patch("modules.acquisition.threading.Thread", DeferredReporter),
+            patch("modules.acquisition.subprocess.run", side_effect=attempt) as run,
             patch("modules.acquisition.time.sleep") as sleep,
         ):
-            result = _run_git(["fetch", "origin"], self.config, retry=True)
+            result = _run_git(["fetch", "origin"], self.config, retry=True, progress=progress)
+        self.assertEqual(len(pending), 2)
         self.assertEqual(result.stdout, "ok")
         self.assertEqual(run.call_count, 2)
         sleep.assert_called_once_with(5)

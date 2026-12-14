@@ -251,6 +251,18 @@ def _cache_lock(path: Path) -> threading.Lock:
         return _CACHE_LOCKS.setdefault(key, threading.Lock())
 
 
+def _git_heartbeat(
+    stopped: threading.Event,
+    progress: Callable[[str], None],
+    interval: int,
+    label: str,
+    started: float,
+) -> None:
+    """A slow progress callback can outlive a retry's bounded join."""
+    while not stopped.wait(interval):
+        progress(f"{label} still running; elapsed {time.perf_counter() - started:.0f}s")
+
+
 def _run_git(
     args: list[str],
     config: AnalysisConfig,
@@ -293,21 +305,10 @@ def _run_git(
                 "command",
             )
             label = "worktree" if operation == "worktree" else f"git {operation}"
-            command_started = time.perf_counter()
-
-            def heartbeat() -> None:
-                if stopped.wait(config.heartbeat_interval_seconds):
-                    return
-                while not stopped.is_set():
-                    progress(
-                        f"{label} still running; elapsed "
-                        f"{time.perf_counter() - command_started:.0f}s"
-                    )
-                    if stopped.wait(config.heartbeat_interval_seconds):
-                        return
-
+            # Bind every attempt's stop signal and clock before the thread starts.
             reporter = threading.Thread(
-                target=heartbeat,
+                target=_git_heartbeat,
+                args=(stopped, progress, config.heartbeat_interval_seconds, label, time.perf_counter()),
                 name=f"metrolith-git-heartbeat-{operation}",
                 daemon=True,
             )

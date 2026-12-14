@@ -10,13 +10,12 @@ from unittest.mock import patch
 
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from modules.contribution_ledger import (
     CONTRIBUTION_COLUMNS,
     RECONCILIATION_EXACT,
     RECONCILIATION_NOT_EVALUABLE,
     RECONCILIATION_RESIDUAL,
-    build_rows,
     join_to_inventory,
     reconcile_repository,
     reconcile_run,
@@ -65,16 +64,6 @@ class SingleMetricImplementationTests(unittest.TestCase):
         self.assertEqual(derive_classes_structs(components), 6)
         self.assertEqual(derive_methods_functions(components), 15)
 
-    def test_core_metrics_uses_the_shared_derivers(self):
-        source = (
-            Path(__file__).resolve().parent.parent / "modules" / "core_metrics.py"
-        ).read_text(encoding="utf-8")
-        # _finalize_metric must call the shared functions rather than repeat the
-        # arithmetic, so the aggregate and the ledger cannot drift.
-        self.assertIn('metric["lines_of_code"] = derive_lines_of_code(metric)', source)
-        self.assertIn('metric["classes_structs"] = derive_classes_structs(metric)', source)
-        self.assertIn('metric["methods_functions"] = derive_methods_functions(metric)', source)
-
 
 class ContributionCaptureTests(unittest.TestCase):
     def _metrics(self, files):
@@ -88,36 +77,34 @@ class ContributionCaptureTests(unittest.TestCase):
         inventory = RepositoryInventory(root)
         return compute_repository_metrics(inventory), inventory
 
-    def test_one_row_per_included_file(self):
+    def test_population_matches_the_sorted_included_files(self):
         metrics, inventory = self._metrics({
-            "a.py": b"x = 1\n",
-            "b.py": b"y = 2\n",
-        })
-        contributions = metrics["file_contributions"]
-        included = [r for r in inventory if r.included_in_metrics]
-        self.assertEqual(len(contributions), len(included))
-
-    def test_rows_are_deterministically_ordered_by_path(self):
-        metrics, _ = self._metrics({
             "z.py": b"z = 1\n", "a.py": b"a = 1\n", "m.py": b"m = 1\n",
+            "notes.md": b"not code\n",
         })
         paths = [row["relative_path"] for row in metrics["file_contributions"]]
-        self.assertEqual(paths, sorted(paths))
+        self.assertEqual(paths, sorted(r.relative_path for r in inventory if r.included_in_metrics))
+        self.assertEqual(paths, ["a.py", "m.py", "z.py"])
 
-    def test_raw_components_are_present_and_typed(self):
-        metrics, _ = self._metrics({"a.java": b"public class A {\n    void run() {}\n}\n"})
-        row = metrics["file_contributions"][0]
+    def test_file_and_aggregate_use_the_same_derived_metrics(self):
+        from modules import core_metrics
+
+        # Substitute distinguishable values so copying the arithmetic into
+        # either projection would break the test even on this simple file.
+        with (
+            patch.object(core_metrics, "derive_lines_of_code", return_value=41),
+            patch.object(core_metrics, "derive_classes_structs", return_value=11),
+            patch.object(core_metrics, "derive_methods_functions", return_value=23),
+        ):
+            metrics, _ = self._metrics({"a.java": b"public class A {\n    void run() {}\n}\n"})
+        row, = metrics["file_contributions"]
         for key in (*LOC_KEYS, *ENTITY_KEYS):
             with self.subTest(component=key):
-                self.assertIn(key, row)
-                self.assertIsInstance(row[key], int)
-
-    def test_derived_values_match_the_shared_derivers(self):
-        metrics, _ = self._metrics({"a.java": b"public class A {\n    void run() {}\n}\n"})
-        row = metrics["file_contributions"][0]
-        self.assertEqual(row["lines_of_code"], derive_lines_of_code(row))
-        self.assertEqual(row["classes_structs"], derive_classes_structs(row))
-        self.assertEqual(row["methods_functions"], derive_methods_functions(row))
+                self.assertIs(type(row[key]), int)
+        for values in (row, metrics["by_language"]["java"], metrics["aggregate"]):
+            self.assertEqual(values["lines_of_code"], 41)
+            self.assertEqual(values["classes_structs"], 11)
+            self.assertEqual(values["methods_functions"], 23)
 
 
 class ReconciliationTests(unittest.TestCase):
@@ -141,6 +128,8 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(found["code_lines"].outcome, RECONCILIATION_EXACT)
         self.assertEqual(found["source_files"].outcome, RECONCILIATION_EXACT)
         self.assertEqual(found["lines_of_code"].outcome, RECONCILIATION_EXACT)
+        # Entity fields are unavailable. Both files still have measured LOC.
+        self.assertIsNone(found["lines_of_code"].reason)
 
     def test_residual_is_reported_when_components_do_not_sum(self):
         result, rows = self._result(
@@ -242,31 +231,36 @@ class InventoryJoinTests(unittest.TestCase):
 
 
 class EndToEndLedgerTests(unittest.TestCase):
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.repo = self.root / "fixture"
-        self.repo.mkdir()
-        (self.repo / "app.py").write_text(
+        cls.addClassCleanup(temporary.cleanup)
+        cls.root = Path(temporary.name)
+        cls.repo = cls.root / "fixture"
+        cls.repo.mkdir()
+        (cls.repo / "app.py").write_text(
             "class App:\n    def run(self):\n        return 1\n", encoding="utf-8"
         )
-        (self.repo / "helper.py").write_text(
+        (cls.repo / "helper.py").write_text(
             "def helper():\n    return 2\n", encoding="utf-8"
         )
-        (self.repo / "notes.md").write_text("# not a source file\n", encoding="utf-8")
-        self.input = self.root / "repositories.csv"
-        self.input.write_text(
+        (cls.repo / "notes.md").write_text("# not a source file\n", encoding="utf-8")
+        cls.input = cls.root / "repositories.csv"
+        cls.input.write_text(
             "url,architecture_type,expected_language,commit_sha,enabled,notes\n"
             f"https://github.com/acme/mono,monolith,Python,{SHA_A},true,one\n",
             encoding="utf-8",
         )
 
+        # The assertions below only read this completed run.
+        cls.run_path = cls._build_run()
+
+    @classmethod
     @contextmanager
-    def _acquire(self, spec_, config, mode="latest", progress=None):
+    def _acquire(cls, spec_, config, mode="latest", progress=None):
         del config, mode, progress
         yield AcquiredRepository(
-            self.repo,
+            cls.repo,
             AcquisitionRecord(
                 repository_url=spec_.url, repository_owner=spec_.owner,
                 repository_name=spec_.repository_name,
@@ -279,112 +273,105 @@ class EndToEndLedgerTests(unittest.TestCase):
             ),
         )
 
-    def _run(self):
+    @classmethod
+    def _build_run(cls):
         config = AnalysisConfig.from_env(
-            output_root=self.root / "output", cache_root=self.root / "cache",
-            temporary_directory=self.root / "temp", workers=1,
+            output_root=cls.root / "output", cache_root=cls.root / "cache",
+            temporary_directory=cls.root / "temp", workers=1,
         )
         with (
-            patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner.acquire_repository", cls._acquire),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             summary = run_benchmark(
-                [self.input], config, "offline", command_line_arguments=["test"]
+                [cls.input], config, "offline", command_line_arguments=["test"]
             )
         return Path(summary["run_directory"])
 
     def test_ledger_and_container_descriptor_are_emitted(self):
-        run = self._run()
+        run = self.run_path
         self.assertTrue((run / "contributions.csv").is_file())
         descriptor = json.loads(
             (run / "contributions" / "container.json").read_text(encoding="utf-8")
         )
         self.assertEqual(descriptor["container_format"], "single_csv")
-        # 1.9.0: the row gained three complexity-state columns. The container
-        # DOCUMENT is unchanged -- `row_contract_version` is a generic semver
-        # pattern there, not a const -- so only the value moves.
-        self.assertEqual(descriptor["row_contract_version"], "1.9.0")
+        from validation.artifact_io.schema_store import schema_version
+
+        self.assertEqual(descriptor["row_contract_version"], schema_version("contribution_row"))
         self.assertIn("selection_evidence", descriptor)
 
     def test_ledger_header_matches_the_fixed_row_contract(self):
-        run = self._run()
+        run = self.run_path
         with (run / "contributions.csv").open(encoding="utf-8", newline="") as handle:
             header = next(csv.reader(handle))
         self.assertEqual(tuple(header), CONTRIBUTION_COLUMNS)
 
-    def test_exact_reconciliation_against_the_emitted_run(self):
-        run = self._run()
-        analysis = json.loads((run / "analysis.json").read_text(encoding="utf-8"))
-        with (run / "contributions.csv").open(encoding="utf-8", newline="") as handle:
-            raw = list(csv.DictReader(handle))
+    def test_typed_ledger_reconciles_with_measurements_and_inventory(self):
+        from validation.artifact_io.reader import open_run
+        from validation.artifact_io.schema_store import validate_document
 
-        numeric = set(LOC_KEYS) | set(ENTITY_KEYS) | {
-            "lines_of_code", "classes_structs", "methods_functions",
-            "source_files_contribution", "size_bytes",
-        }
-        rows = [
-            {
-                key: (None if value == "" else (int(value) if key in numeric else value))
-                for key, value in row.items()
-            }
-            for row in raw
-        ]
+        view = open_run(self.run_path)
+        self.assertTrue(view.has_contribution_ledger)
+        rows = list(view.stream_contributions())
+        self.assertEqual([row["relative_path"] for row in rows], ["app.py", "helper.py"])
+        for row in rows:
+            self.assertEqual(validate_document("contribution_row", dict(row), "contributions.csv"), [])
+            self.assertEqual(row["lines_of_code"], derive_lines_of_code(row))
+            self.assertEqual(row["classes_structs"], derive_classes_structs(row))
+            self.assertEqual(row["methods_functions"], derive_methods_functions(row))
 
-        report = reconcile_run(analysis, rows)
+        report = reconcile_run(view.repositories, rows)
         self.assertTrue(report["reconciled"], json.dumps(report, indent=2)[:2000])
         self.assertEqual(report["residual_count"], 0)
         self.assertGreater(report["exact_count"], 0)
+        self.assertEqual(join_to_inventory(rows, view.inventories, results=view.repositories), [])
 
-    def test_ledger_rows_join_to_the_emitted_inventory(self):
-        run = self._run()
-        with (run / "contributions.csv").open(encoding="utf-8", newline="") as handle:
-            rows = list(csv.DictReader(handle))
-        inventories = {
-            path.name: json.loads(path.read_text(encoding="utf-8"))
-            for path in (run / "file_inventory").glob("*.json")
-        }
-        for inventory in inventories.values():
-            inventory.setdefault(
-                "repository_url", rows[0]["repository_url"] if rows else ""
-            )
-        self.assertEqual(join_to_inventory(rows, inventories), [])
+    def test_validation_detects_inconsistent_inventory_and_repeated_measurement_errors(self):
+        import shutil
 
-    def test_non_source_files_are_absent_from_the_ledger(self):
-        run = self._run()
-        with (run / "contributions.csv").open(encoding="utf-8", newline="") as handle:
-            paths = {row["relative_path"] for row in csv.DictReader(handle)}
-        self.assertIn("app.py", paths)
-        self.assertNotIn("notes.md", paths)
+        from validation.scripts.validate_outputs import validate_run
 
-    def test_ledger_validates_against_the_packaged_schema(self):
-        from validation.artifact_io import schema_store
-        from validation.artifact_io.contracts import contract_for
-        from validation.artifact_io.strict_csv import JSON_NULL, read_rows
+        run = shutil.copytree(self.run_path, self.root / "damaged")
+        clean = validate_run(run)
+        self.assertTrue(clean["passed"], clean["failures"])
+        path, = (run / "file_inventory").glob("*.json")
+        original = path.read_bytes()
+        for field, value in (
+            ("inventory_schema_version", "1.6.0"),
+            ("relative_path", "absent.py"),
+            ("detected_language", "Java"),
+            ("content_hash", "0" * 64),
+            ("size_bytes", 0),
+        ):
+            with self.subTest(field=field):
+                inventory = json.loads(original)
+                target = inventory if field == "inventory_schema_version" else inventory["files"][0]
+                target[field] = value
+                path.write_text(json.dumps(inventory), encoding="utf-8")
+                report = validate_run(run)
+                self.assertFalse(report["passed"])
+                self.assertIn("inventory", " ".join(report["failures"]))
+        path.write_bytes(original)
 
-        run = self._run()
-        rows = read_rows(
-            run / "contributions.csv", "contributions.csv",
-            contract_for("contributions.csv", "1.5.0"),
-        )
-        self.assertGreater(len(rows), 0)
-        for row in rows:
-            payload = {
-                name: (None if value is JSON_NULL else value)
-                for name, value in row.items() if value is not None
-            }
-            violations = schema_store.validate_document(
-                "contribution_row", payload, "contributions.csv"
-            )
-            self.assertEqual([str(item) for item in violations], [])
-
-    def test_reader_streams_the_ledger(self):
-        from validation.artifact_io.reader import open_run
-
-        run = self._run()
-        view = open_run(run)
-        self.assertTrue(view.has_contribution_ledger)
-        streamed = list(view.stream_contributions())
-        self.assertGreater(len(streamed), 0)
+        # All three projections agree on the wrong file value. The
+        # independently checked aggregate must still expose the discrepancy.
+        repo, = (run / "repositories").glob("*.json")
+        for path in (repo, run / "analysis.json"):
+            doc = json.loads(path.read_bytes())
+            subject = doc[0] if isinstance(doc, list) else doc
+            subject["metrics"]["file_contributions"][0]["lines_of_code"] += 1
+            path.write_text(json.dumps(doc), encoding="utf-8")
+        path = run / "contributions.csv"
+        with path.open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        rows[0]["lines_of_code"] = str(int(rows[0]["lines_of_code"]) + 1)
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=CONTRIBUTION_COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+        report = validate_run(run)
+        self.assertFalse(report["passed"])
+        self.assertIn("sum of file contributions", " ".join(report["failures"]))
 
 
 if __name__ == "__main__":  # pragma: no cover

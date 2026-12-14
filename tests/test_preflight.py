@@ -30,11 +30,10 @@ from unittest.mock import patch
 from modules import preflight
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from modules.preflight import (
     CapabilityCheck,
     PreflightRefused,
-    PreflightReport,
     probe_parser_capabilities,
     stage_a,
     stage_b,
@@ -158,7 +157,7 @@ class CohortFixture(unittest.TestCase):
 
         patches = [
             patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
             patch.object(runner_module, "compute_repository_metrics", recording_metrics),
         ]
         if probes is not None:
@@ -394,12 +393,16 @@ class StageBDecisionTests(unittest.TestCase):
         self.assertFalse(report.refused)
 
     def test_the_barrier_is_skipped_only_when_nothing_can_refuse(self):
-        self.assertFalse(preflight.barrier_can_refuse({
-            "a": available("a"), "b": available("b"),
-        }))
-        self.assertTrue(preflight.barrier_can_refuse({
-            "a": available("a"), "b": unavailable("b"),
-        }))
+        probes = {parser_capability(lang): available(parser_capability(lang))
+                  for lang in (*preflight.TREE_SITTER_LANGUAGES, "Python")}
+        self.assertFalse(preflight.barrier_can_refuse(probes))
+        java = parser_capability("Java")
+        probes[java] = unavailable(java)
+        self.assertTrue(preflight.barrier_can_refuse(probes))
+        del probes[java]
+        self.assertTrue(preflight.barrier_can_refuse(probes))
+        self.assertFalse(stage_b({}, probes=probes).refused)
+        self.assertTrue(stage_b({java: {"source"}}, probes=probes).refused)
 
 
 class StageBIntegrationTests(CohortFixture):
@@ -409,6 +412,9 @@ class StageBIntegrationTests(CohortFixture):
         summary = self.run_cohort(source, missing=(parser_capability("Go"),))
         self.assertEqual(summary["status"], "completed")
         self.assertEqual(len(self.parsed), 1)
+        manifest = json.loads((Path(summary["run_directory"]) / "run_manifest.json").read_bytes())
+        self.assertEqual(manifest["parser_initialization"]["Go"], "failed")
+        self.assertEqual(manifest["parser_initialization"]["Python"], "complete")
 
     def test_python_only_subject_with_no_tree_sitter_at_all_is_allowed(self):
         url = self.add_repository("pyonly2", {"app.py": PYTHON_SOURCE})
@@ -631,10 +637,15 @@ class DoctorSharesTheModelTests(unittest.TestCase):
             cache_root=root / "cache",
             temporary_directory=root / "worktrees",
         )
-        report = pipeline.doctor_report(config)
+        with patch.object(preflight.subprocess, "run", side_effect=FileNotFoundError("git")):
+            report = pipeline.doctor_report(config)
         payload = json.loads(json.dumps(report))
-        self.assertIn("checks", payload)
-        self.assertIn("blocking_failures", payload)
+        git = next(c for c in payload["checks"] if c["capability"] == "git")
+        self.assertEqual(git["state"], "unavailable")
+        self.assertFalse(git["blocking"])
+        self.assertEqual(git["required_by"], [])
+        self.assertNotIn("git", payload["blocking_failures"])
+        self.assertTrue(payload["healthy"], payload["blocking_failures"])
         self.assertEqual(payload["stage"], PreflightStage.GLOBAL.value)
         # Grammar states are reported; none of them decides `healthy`.
         parsers = [c for c in payload["checks"] if c["capability"].endswith("_parser")]

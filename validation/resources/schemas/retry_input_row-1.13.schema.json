@@ -1,0 +1,53 @@
+{
+  "$id": "https://archlens.dev/schemas/retry_input_row-1.13.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One row of retry_failed_or_partial.csv. A failed acquisition can retain the original abbreviated GitHub commit ID. An empty value is not a replayable pin.",
+  "properties": {
+    "architecture_type": {
+      "type": "string"
+    },
+    "commit_sha": {
+      "pattern": "^([0-9a-f]{7,40})?$",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "enabled": {
+      "enum": [
+        "TRUE",
+        "FALSE",
+        "true",
+        "false",
+        "True",
+        "False",
+        ""
+      ]
+    },
+    "expected_language": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "notes": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "url": {
+      "minLength": 1,
+      "type": "string"
+    }
+  },
+  "required": [
+    "url",
+    "architecture_type",
+    "commit_sha",
+    "enabled"
+  ],
+  "title": "Metrolith retry input row 1.13",
+  "type": "object"
+}

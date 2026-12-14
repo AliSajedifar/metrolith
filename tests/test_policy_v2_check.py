@@ -39,7 +39,7 @@ from modules.benchmark_qualification import (
     QUALIFICATION_PROFILE as _QUALIFICATION_PROFILE,
 )
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from modules.policy import check as check_module
 from modules.policy import findings as finding_module
 from modules.policy import metrics as metric_module
@@ -47,8 +47,6 @@ from modules.policy import rules as rule_module
 from modules.policy.document import PolicyDocumentInvalid, load_policy
 from modules.policy.document_v2 import (
     POLICY_DOCUMENT_V2_FORMAT_VERSION,
-    MetricRule,
-    PolicyOptions,
     PolicyV2Document,
     adapt_v1_document,
     load_any_policy,
@@ -176,7 +174,7 @@ class RunBuilder:
             patch("modules.benchmark_runner.acquire_repository", acquire),
             patch(
                 "modules.benchmark_runner._distribution_version",
-                return_value="4.0.0",
+                return_value=PROGRAM_VERSION,
             ),
         ):
             summary = run_benchmark(

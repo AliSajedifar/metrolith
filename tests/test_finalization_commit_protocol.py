@@ -38,7 +38,7 @@ from unittest.mock import patch
 from modules import run_artifacts as run_artifacts_module
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from validation.artifact_io.compatibility import RunLifecycle
 from validation.artifact_io.reader import open_run
 from validation.scripts.semantic_projection import measurement_semantic_hash
@@ -96,7 +96,7 @@ class FinalizationFixture(unittest.TestCase):
         )
         with (
             patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             return run_benchmark(
                 [self.input], config, "offline", command_line_arguments=["test"]
@@ -380,8 +380,6 @@ class CommitFailureTests(FinalizationFixture):
 
     def test_a_crash_before_commit_leaves_a_running_run(self):
         """Simulates interruption between staging and the rename."""
-        original = run_artifacts_module.RunArtifacts._self_validation_problems
-
         def raise_after_staging(inner_self, candidate_status_path=None, candidate_manifest_path=None):
             del candidate_status_path
             raise KeyboardInterrupt("simulated interruption")
@@ -687,7 +685,7 @@ class Known15SchemaDefectTests(FinalizationFixture):
 
         with (
             patch("modules.benchmark_runner.acquire_repository", fail_acquisition),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             config = AnalysisConfig.from_env(
                 output_root=self.root / "output",

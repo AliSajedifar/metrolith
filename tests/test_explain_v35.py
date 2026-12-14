@@ -6,8 +6,6 @@ from pathlib import Path
 
 from modules.cli.explain_command import (
     CROSS_LANGUAGE_CAVEAT,
-    EXPLANATION_FORMAT_VERSION,
-    GROUP_ORDER,
     ONLY_CHOICES,
     build_explanation,
     render_text,
@@ -75,6 +73,7 @@ class _FakeDiagnostic:
         from modules.diagnostics import ExplanationCompleteness
 
         self.repository_url = url
+        self.subject_key = kwargs.get("subject_key", "")
         self.analysis_status = kwargs.get("analysis_status", "complete")
         self.core_metric_status = self.analysis_status
         self.metric_statuses = kwargs.get("metric_statuses", {"loc_status": "complete"})
@@ -206,6 +205,20 @@ class GroupingTests(unittest.TestCase):
         payload = build_explanation(projection, repository="https://x/absent")
         self.assertTrue(payload["repository_filter_unmatched"])
 
+    def test_a_local_subject_has_a_stable_label_and_a_nullable_locator(self):
+        from validation.artifact_io.schema_store import validate_document
+
+        projection = _FakeProjection([
+            _FakeDiagnostic(None, subject_key="example:local", family_status="failed"),
+            _FakeDiagnostic("https://x/b", family_status="failed"),
+        ])
+        payload = build_explanation(projection, repository="example:local")
+        entry, = [e for group in payload["groups"] for e in group["entries"]]
+        self.assertEqual(entry["subject_key"], "example:local")
+        self.assertIsNone(entry["repository_url"])
+        self.assertIn("example:local", render_text(payload))
+        self.assertEqual(validate_document("explain_output", payload, "local.json"), [])
+
 
 class WordingTests(unittest.TestCase):
     def test_grouping_is_labelled_as_attention_not_severity(self):
@@ -241,16 +254,43 @@ class WordingTests(unittest.TestCase):
         )
 
 
-class PreservedRunExplainTests(unittest.TestCase):
-    def setUp(self):
-        self.run = find_run()
-        self.projection = project_run(open_run(self.run))
-        self.payload = build_explanation(self.projection)
+class InvalidEvidenceTests(unittest.TestCase):
+    def test_bad_nested_shapes_and_qualification_are_reported_in_json(self):
+        import io
+        import shutil
+        import tempfile
+        from argparse import Namespace
+        from contextlib import redirect_stdout
 
-    def test_format_version_is_declared(self):
-        self.assertEqual(
-            self.payload["explanation_format_version"], EXPLANATION_FORMAT_VERSION
-        )
+        from modules.cli.explain_command import EXIT_INVALID_ARTIFACTS, handle
+
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("analysis.json", "benchmark_qualification.json"):
+                with self.subTest(artifact=name):
+                    run = Path(root) / name.split(".")[0]
+                    shutil.copytree(find_run("1.5.0"), run)
+                    broken = [{"metrics": 1}] if name == "analysis.json" else {"records": [None]}
+                    (run / name).write_text(json.dumps(broken), encoding="utf-8")
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        rc = handle(Namespace(run_directory=run, format="json"))
+                    self.assertEqual(rc, EXIT_INVALID_ARTIFACTS)
+                    evidence = json.loads(output.getvalue())["run_evidence"]
+                    self.assertIn(name, [row["source_artifact"] for row in evidence])
+
+
+class PreservedRunExplainTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.run_path = find_run()
+        cls.projection = project_run(open_run(cls.run_path))
+        cls.payload = build_explanation(cls.projection)
+
+    def test_populated_groups_conform_to_the_registered_contract(self):
+        from validation.artifact_io.schema_store import validate_document
+
+        self.assertTrue(any(group["entries"] for group in self.payload["groups"]))
+        self.assertEqual(validate_document("explain_output", self.payload, "explain.json"), [])
 
     def test_the_failed_control_is_grouped_as_expected_family_failed(self):
         groups = {
@@ -260,7 +300,7 @@ class PreservedRunExplainTests(unittest.TestCase):
         self.assertIn("https://github.com/7ep/demo", groups["expected-family-failed"])
 
     def test_output_is_deterministic(self):
-        second = build_explanation(project_run(open_run(self.run)))
+        second = build_explanation(project_run(open_run(self.run_path)))
         self.assertEqual(
             json.dumps(self.payload, sort_keys=True),
             json.dumps(second, sort_keys=True),
@@ -282,6 +322,7 @@ class PreservedRunExplainTests(unittest.TestCase):
                     if item["relative_path"] is None:
                         self.assertIn(f"({item['evidence_scope']} scope)", text)
                         return
+        self.fail("the control must contain at least one repository-scoped diagnostic")
 
     def test_missing_evidence_is_named_as_not_evaluable(self):
         text = render_text(self.payload)

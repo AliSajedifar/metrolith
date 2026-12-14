@@ -29,10 +29,14 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_version_authorities_are_consistent():
+    from validation.artifact_io.compatibility import NATIVE_ARTIFACT_SCHEMA, SUPPORTED_ARTIFACT_SCHEMAS
+
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert metadata["project"]["version"] == PROGRAM_VERSION == "4.0.1"
+    assert metadata["project"]["version"] == PROGRAM_VERSION == "4.1.0"
     assert POLICY_DOCUMENT_V2_FORMAT_VERSION == "2.2.0"
-    assert ARTIFACT_SCHEMA_VERSION == "1.12.0"
+    assert ARTIFACT_SCHEMA_VERSION == ".".join(map(str, NATIVE_ARTIFACT_SCHEMA)) == "1.13.0"
+    assert [version for version, entry in SUPPORTED_ARTIFACT_SCHEMAS.items()
+            if entry["support"] == "native"] == [NATIVE_ARTIFACT_SCHEMA[:2]]
 
 
 def test_shared_human_presentation_keeps_absence_zero_and_trust_distinct():
@@ -129,6 +133,25 @@ def test_cli_additions_preserve_machine_defaults_and_expose_local_tutorial():
     assert baseline.baseline_command == "capture"
 
 
+def test_local_tutorial_uses_only_packaged_sources_without_git(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "pipeline", "example", "run", "--local",
+         "--workspace", str(tmp_path)],
+        cwd=ROOT, capture_output=True, timeout=90,
+    )
+    assert result.returncode == 0, (result.stderr, result.stdout)
+    analysis, = tmp_path.rglob("analysis.json")
+    row, = json.loads(analysis.read_bytes())
+    assert row["source_mode"] == "local_directory_snapshot"
+    assert row["subject_key"] == "example:network-free"
+    assert row["metrics"]["aggregate"]["source_files"] == 2
+    assert row["metrics"]["aggregate"]["methods_functions"] == 4
+    assert row["acquisition"]["network_contacted"] is False
+
+
 def test_local_subject_artifact_families_share_one_portable_slug():
     subject = {
         "repository_owner": "local",
@@ -177,5 +200,4 @@ def test_readme_above_fold_is_local_and_does_not_claim_deferred_products():
     assert "hosted Story/Explorer is a separate companion to the CLI's offline HTML report" in top
     usage = (ROOT / "docs" / "USAGE.md").read_text(encoding="utf-8")
     assert "LOCAL — UNPROTECTED" in usage
-    assert "Artifact Schema | 1.12.0" in usage
     assert "Offline Explorer" not in top

@@ -1,0 +1,178 @@
+{
+  "$id": "https://archlens.dev/schemas/performance_profile-1.1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "else": {
+        "properties": {
+          "comparability_verdict": {
+            "const": "comparable"
+          },
+          "median_seconds": {
+            "type": "number"
+          },
+          "raw_samples": {
+            "minItems": 1
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "sample_count": {
+            "const": 0
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "comparability_verdict": {
+            "const": "not_evaluable"
+          },
+          "median_seconds": {
+            "type": "null"
+          },
+          "percentiles": {
+            "maxProperties": 0
+          },
+          "raw_samples": {
+            "maxItems": 0
+          }
+        }
+      }
+    }
+  ],
+  "description": "Report-only per-repository wall times recorded for the measured subjects in one completed run. The profile is a derived artifact and is excluded from semantic comparison.",
+  "properties": {
+    "absolute_noise_floor_seconds": {
+      "minimum": 0,
+      "type": "number"
+    },
+    "acquisition_mode": {
+      "enum": [
+        "latest",
+        "frozen",
+        "offline"
+      ]
+    },
+    "blocking": {
+      "const": false,
+      "description": "Report-only until repeated stability evidence exists (plan section 19.8)."
+    },
+    "cache_mode": {
+      "enum": [
+        "warm",
+        "cold",
+        "mixed",
+        null
+      ]
+    },
+    "cohort_or_case_hash": {
+      "description": "SHA-256 over the ordered subject mapping, source modes, scope identifiers, analysis states, cache observations, sample presence, inventory settings, execution mode and measurement contracts.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "comparability_verdict": {
+      "enum": [
+        "comparable",
+        "incomparable_shape",
+        "incomparable_environment",
+        "not_evaluable"
+      ]
+    },
+    "host_class": {
+      "description": "Digest of the recorded measurement platform, or unknown if unavailable.",
+      "type": "string"
+    },
+    "median_seconds": {
+      "minimum": 0,
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "parser_versions": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "percentiles": {
+      "additionalProperties": {
+        "minimum": 0,
+        "type": "number"
+      },
+      "type": "object"
+    },
+    "performance_format_version": {
+      "const": "1.1.0"
+    },
+    "profile_hash": {
+      "description": "SHA-256 of the sorted JSON object with profile_hash omitted. This detects inconsistent copies without authenticating the producer.",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "profiler_identity": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "program_version": {
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "type": "string"
+    },
+    "python_version": {
+      "type": "string"
+    },
+    "raw_samples": {
+      "description": "Finite, nonnegative repository durations in canonical subject order.",
+      "items": {
+        "minimum": 0,
+        "type": "number"
+      },
+      "minItems": 0,
+      "type": "array"
+    },
+    "sample_count": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "timing_definition": {
+      "description": "Which normative clock the samples measure (plan section 19.1).",
+      "type": "string"
+    },
+    "warmup_count": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "workers": {
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "absolute_noise_floor_seconds",
+    "acquisition_mode",
+    "blocking",
+    "cache_mode",
+    "cohort_or_case_hash",
+    "comparability_verdict",
+    "host_class",
+    "median_seconds",
+    "parser_versions",
+    "percentiles",
+    "performance_format_version",
+    "profile_hash",
+    "profiler_identity",
+    "program_version",
+    "python_version",
+    "raw_samples",
+    "sample_count",
+    "timing_definition",
+    "warmup_count",
+    "workers"
+  ],
+  "title": "Metrolith performance profile 1.1",
+  "type": "object"
+}

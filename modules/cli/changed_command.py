@@ -60,15 +60,6 @@ def add_parser(subparsers) -> Any:
         "--timings", action="store_true",
         help="Write observational phase timings to stderr only",
     )
-    # Keep the public v1 surface closed while satisfying the shared config
-    # loader's internal namespace contract. Workspace locations remain
-    # configurable through the ordinary Metrolith environment variables.
-    parser.set_defaults(
-        workspace=None,
-        output_root=None,
-        cache_root=None,
-        temp_dir=None,
-    )
     return parser
 
 

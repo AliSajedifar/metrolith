@@ -8,15 +8,13 @@ missing — and it answers it from the run's own artifacts.
 Assurance states (plan section 16.2):
 
 ``exact_environment_ready``
-    Impossible when the original run has no real profiler commit SHA. A content
-    manifest supports local drift detection; it is not a third-party
-    exact-revision claim, so this state is never reached on such a run.
+    Reserved for independently verified environments. A recorded commit alone
+    cannot establish that the current evaluator and dependencies are identical.
 ``compatible_reexecution_ready``
-    The program, contract, policy, and parser versions agree and the full
-    normalized population is available.
+    The metric contract is compatible and the full enabled input can be pinned.
 ``resolved_subset_only``
-    No normalized-input ledger, so only the repositories that actually resolved
-    can be re-executed. An older run always lands here.
+    At least one measured revision can be replayed, but the complete normalized
+    population is absent or includes inputs without immutable remote pins.
 ``not_reproducible``
     A blocker prevents re-execution.
 ``invalid_artifacts``
@@ -33,13 +31,15 @@ from the flags that were passed.
 from __future__ import annotations
 
 import json
-import os
+import re
 import subprocess
+import sys
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from typing import Any, Mapping
 
 from modules.config import (
-    ARTIFACT_SCHEMA_VERSION,
+    AnalysisConfig,
     INVENTORY_SCHEMA_VERSION,
     METRIC_CONTRACT_VERSION,
     PROGRAM_VERSION,
@@ -50,11 +50,7 @@ EXIT_NOT_REPRODUCIBLE = 1
 EXIT_USAGE = 2
 EXIT_INVALID_ARTIFACTS = 3
 
-# 1.1.0: 1.0 predated fields this command already emitted, while its
-# schema declared `additionalProperties: false`, so every real invocation
-# violated its own published contract. The emitted payload is the intended
-# interface, so the schema was brought up to it rather than the reverse.
-REPRODUCTION_FORMAT_VERSION = "1.1.0"
+REPRODUCTION_FORMAT_VERSION = "1.2.0"
 
 STATE_EXACT = "exact_environment_ready"
 STATE_COMPATIBLE = "compatible_reexecution_ready"
@@ -116,6 +112,10 @@ def add_parser(subparsers) -> None:
         help="Isolated output root. Must not be the source run's output root.",
     )
     reproduce.add_argument(
+        "--cache-root", type=Path,
+        help="Local Git mirror directory for preflight and execution (defaults to the current workspace).",
+    )
+    reproduce.add_argument(
         "--workers", type=int, default=1,
         help="Worker count. Final benchmark evidence uses 1 (the default).",
     )
@@ -127,18 +127,18 @@ def handle(args) -> int:
 
     try:
         view = open_run(args.run_directory)
-    except ArtifactStructureError as exc:
-        print(f"[ERROR] {exc}")
+        payload = preflight(view, cache_root=getattr(args, "cache_root", None))
+        if getattr(args, "execute", False):
+            refusal = authorize_execution(args, view, payload)
+            if refusal is not None:
+                print(f"[REFUSED] {refusal}", file=sys.stderr)
+                return EXIT_USAGE
+            # Progress from the benchmark runner belongs off the JSON channel.
+            with redirect_stdout(sys.stderr) if args.format == "json" else nullcontext():
+                payload = execute(args, view, payload)
+    except (ArtifactStructureError, ValueError, OSError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
         return EXIT_INVALID_ARTIFACTS
-
-    payload = preflight(view)
-
-    if getattr(args, "execute", False):
-        refusal = authorize_execution(args, view, payload)
-        if refusal is not None:
-            print(f"[REFUSED] {refusal}")
-            return EXIT_USAGE
-        payload = execute(args, view, payload)
 
     if args.format == "json":
         print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
@@ -147,27 +147,96 @@ def handle(args) -> int:
 
     if payload["assurance_state"] == STATE_INVALID:
         return EXIT_INVALID_ARTIFACTS
-    if payload["assurance_state"] == STATE_NOT_REPRODUCIBLE:
+    if payload["assurance_state"] == STATE_NOT_REPRODUCIBLE or payload["execution_error"]:
         return EXIT_NOT_REPRODUCIBLE
     return EXIT_READY
 
 
+def _remote_url(value: Any) -> str | None:
+    """Only recorded, canonical locators can be handed to acquisition."""
+    from modules.repository_input import canonicalize_github_url
+
+    if isinstance(value, str) and value:
+        try:
+            if canonicalize_github_url(value) == value:
+                return value
+        except ValueError:
+            pass
+    return None
+
+
+def _commit(value: Any) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9]{40}", value):
+        return value.lower()
+    return None
+
+
+def _resolved(view) -> dict[str, str]:
+    """A worktree's HEAD is provenance, never an identity for its measured bytes."""
+    commits: dict[str, str] = {}
+    seen: set[str] = set()
+    for row in view.repositories:
+        url = _remote_url(row.get("repository_url"))
+        if not url:
+            continue
+        if url in seen:
+            raise ValueError(f"ambiguous repository identity for {url}")
+        seen.add(url)
+        if row.get("source_mode") not in (None, "remote_git_revision", "local_git_revision"):
+            continue
+        acquisition = row.get("acquisition")
+        if not isinstance(acquisition, Mapping):
+            continue
+        sha = _commit(acquisition.get("analyzed_commit_sha"))
+        if sha and acquisition.get("commit_verification_status") in (None, "verified"):
+            commits[url] = sha
+    return commits
+
+
+def _enabled_rows(view) -> list[Mapping[str, Any]]:
+    return [
+        row for row in view.normalized_input or ()
+        if row.get("normalized_enabled") is True
+        and row.get("duplicate_classification") != "identical_duplicate"
+    ]
+
+
+def _full_population(view, resolved: Mapping[str, str]) -> dict[str, str]:
+    """Return all pins, or none if the complete enabled input cannot be replayed."""
+    pins: dict[str, str] = {}
+    if any(row.get("source_mode") in ("local_directory_snapshot", "local_worktree_snapshot")
+           for row in view.repositories):
+        return {}
+    for row in _enabled_rows(view):
+        url = _remote_url(row.get("canonical_url"))
+        if not url or url in pins or row.get("source_mode") not in (
+            None, "remote_git_revision", "local_git_revision"
+        ):
+            return {}
+        measured = resolved.get(url)
+        requested = _commit(row.get("requested_sha"))
+        if measured and requested and requested != measured:
+            raise ValueError(f"requested and analyzed commits disagree for {url}")
+        sha = measured or requested
+        if not sha:
+            return {}
+        pins[url] = sha
+    # Incomplete ledgers cannot silently turn 'full' into a smaller experiment.
+    return pins if resolved.keys() <= pins.keys() else {}
+
+
 def selected_repositories(args, view) -> list[str]:
-    """Resolve the execution scope to a concrete repository list."""
+    """Resolve the execution scope to a list backed by recorded immutable commits."""
     scope = getattr(args, "scope", "resolved-subset")
+    resolved = _resolved(view)
     if scope == "repository":
-        return list(getattr(args, "repository", None) or [])
-    if scope == "full":
-        normalized = view.normalized_input
-        if normalized is None:
+        requested = list(getattr(args, "repository", None) or ())
+        if len(set(requested)) != len(requested) or not set(requested) <= resolved.keys():
             return []
-        return sorted({
-            str(row.get("canonical_url"))
-            for row in normalized
-            if row.get("normalized_enabled")
-            and row.get("duplicate_classification") != "identical_duplicate"
-        })
-    return sorted(view.repositories_by_url)
+        return requested
+    if scope == "full":
+        return sorted(_full_population(view, resolved))
+    return sorted(resolved)
 
 
 def _overlaps(first: Path, second: Path) -> bool:
@@ -215,6 +284,8 @@ def authorize_execution(args, view, report) -> str | None:
     if mode == "offline" and getattr(args, "allow_network", False):
         return "--allow-network is not meaningful with --mode offline"
 
+    if getattr(args, "workers", 1) < 1:
+        return "--workers must be at least one"
     output_root = getattr(args, "output_root", None)
     if output_root is None:
         return "--execute requires an explicit isolated --output-root"
@@ -247,6 +318,11 @@ def authorize_execution(args, view, report) -> str | None:
             "the source run is immutable"
         )
 
+    local = AnalysisConfig.from_env(cache_root=getattr(args, "cache_root", None))
+    for label, path in (("cache root", local.cache_root), ("temporary directory", local.temporary_directory)):
+        if path is not None and _overlaps(path, source_root or source_run):
+            return f"the {label} must be isolated from the source run and its output root"
+
     scope = getattr(args, "scope", "resolved-subset")
     if scope == "repository" and not getattr(args, "repository", None):
         return "--scope repository requires at least one --repo"
@@ -256,9 +332,15 @@ def authorize_execution(args, view, report) -> str | None:
             "the resolved subset"
         )
 
+    if scope != "repository" and getattr(args, "repository", None):
+        return "--repo requires --scope repository"
     selected = selected_repositories(args, view)
     if not selected:
-        return "the selected scope contains no repositories"
+        if scope == "repository":
+            return "each --repo must identify a distinct, recorded repository with an analyzed commit"
+        if scope == "full":
+            return "--scope full requires a recorded URL and immutable commit for every enabled input"
+        return "the selected scope contains no resolved repositories"
     if (
         len(selected) > LARGE_RUN_REPOSITORY_THRESHOLD
         and not getattr(args, "confirm_large_run", False)
@@ -271,6 +353,27 @@ def authorize_execution(args, view, report) -> str | None:
     return None
 
 
+def _measurement_settings(manifest: Mapping[str, Any], config: AnalysisConfig) -> str:
+    """Restore measurement choices without adopting another machine's writable paths."""
+    mode = manifest.get("execution_mode")
+    settings = manifest.get("effective_configuration")
+    if mode not in ("metrics", "all") or not isinstance(settings, Mapping):
+        raise ValueError("the recorded execution mode or effective configuration is unavailable")
+    full = settings.get("full_inventory")
+    limit = settings.get("max_source_file_size_bytes")
+    if type(full) is not bool or type(limit) is not int or limit <= 0:
+        raise ValueError("expected a full_inventory boolean and positive max_source_file_size_bytes")
+    if limit > config.max_source_file_size_bytes:
+        raise ValueError(
+            f"the recorded file limit ({limit} bytes) exceeds the local limit "
+            f"({config.max_source_file_size_bytes}). Set METROLITH_MAX_SOURCE_FILE_SIZE "
+            "to at least the recorded value to reproduce this scope."
+        )
+    config.full_inventory = full
+    config.max_source_file_size_bytes = limit
+    return mode
+
+
 def execute(args, view, report) -> dict[str, Any]:
     """Re-execute the selected scope into an isolated output root.
 
@@ -279,8 +382,8 @@ def execute(args, view, report) -> dict[str, Any]:
     whose meaning has changed between versions.
     """
     from modules.benchmark_runner import run_benchmark
-    from modules.config import AnalysisConfig
     from modules.repository_input import RepositorySpec
+    from modules.subject import canonical_remote_subject_key
 
     selected = selected_repositories(args, view)
     output_root = Path(args.output_root).resolve()
@@ -288,65 +391,66 @@ def execute(args, view, report) -> dict[str, Any]:
     # invocation actually did rather than what it intended to do.
     output_root_existed = output_root.exists()
 
-    # A repository that never resolved has no entry in `analysis.json`, so
-    # building its spec from that alone invented `architecture_type="unknown"`
-    # and dropped its expected language — silently reproducing something other
-    # than what the original run was asked to measure. The normalized-input
-    # ledger is the artifact that still knows those values, so it is consulted
-    # first for identity and the result is used only for the analyzed SHA.
-    ledger: dict[str, Mapping[str, Any]] = {}
-    for row in view.normalized_input or ():
-        url = str(row.get("canonical_url") or "")
-        if url:
-            ledger[url] = row
-
+    # Use the same immutable identities admitted by the selected scope.
+    # An unresolved full-population entry can still have an explicit input pin.
+    ledger = {row["canonical_url"]: row for row in _enabled_rows(view) if row.get("canonical_url")}
+    pins = _resolved(view)
+    if args.scope == "full":
+        pins = _full_population(view, pins)
+    if not selected or not set(selected) <= pins.keys():
+        raise ValueError("the selected scope has no complete immutable revision mapping")
     specs: list[RepositorySpec] = []
     for url in selected:
         result = view.repositories_by_url.get(url) or {}
-        acquisition = result.get("acquisition") or {}
         recorded = ledger.get(url, {})
-        architecture = (
-            result.get("architecture_type")
-            or recorded.get("architecture_metadata")
-        )
+        subject = recorded.get("subject_key") or result.get("subject_key")
+        if result.get("subject_key_basis") != "explicit" and subject == canonical_remote_subject_key(url):
+            subject = None
         specs.append(RepositorySpec(
             url=url,
-            architecture_type=str(architecture) if architecture else "unknown",
+            architecture_type=(
+                recorded.get("architecture_metadata") or result.get("architecture_type") or "unknown"
+            ),
             expected_language=(
-                result.get("expected_language") or recorded.get("expected_language")
+                recorded.get("expected_language") or result.get("expected_language")
             ),
-            commit_sha=(
-                acquisition.get("analyzed_commit_sha")
-                or result.get("requested_commit_sha")
-                or recorded.get("requested_sha")
-            ),
+            subject_key=subject,
+            commit_sha=pins[url],
             enabled=True,
         ))
 
-    config = AnalysisConfig.from_env(
-        output_root=output_root,
-        workers=max(1, int(getattr(args, "workers", 1) or 1)),
-    )
-
     summary: dict[str, Any] = {}
     execution_error: str | None = None
+    workers = getattr(args, "workers", 1)
     try:
+        config = AnalysisConfig.from_env(
+            output_root=output_root, workers=workers, cache_root=getattr(args, "cache_root", None)
+        )
+        execution_mode = _measurement_settings(view.manifest, config)
         summary = run_benchmark(
             input_paths=None,
             repository_specs=specs,
             config=config,
+            execution_mode=execution_mode,
+            single_repository=view.manifest.get("input_source") == "single_repository" and len(specs) == 1,
             acquisition_mode=args.mode,
             command_line_arguments=["metrolith", "reproduce", "--execute"],
         ) or {}
+        status = summary.get("status")
+        if status not in ("completed", "completed_with_errors"):
+            execution_error = f"reproduction ended with status {status or 'unavailable'}"
+        elif not summary.get("run_directory") or not Path(summary["run_directory"]).is_dir():
+            execution_error = "reproduction did not produce a run directory"
+        elif summary.get("failure_count"):
+            execution_error = f"{summary['failure_count']} selected repository analyses failed"
     except Exception as exc:
-        # An aborted execution must still be reported truthfully — neither as a
-        # silent success nor as a read-only preflight.
+        # Keep the preflight and recorded observations available after a failed attempt.
         execution_error = f"{type(exc).__name__}: {exc}"
 
     run_directory = summary.get("run_directory")
     payload = dict(report)
     payload.update({
-        "executed": True,
+        "executed": execution_error is None,
         "execution_attempted": True,
         "execution_error": execution_error,
         "mode": args.mode,
@@ -361,19 +465,15 @@ def execute(args, view, report) -> dict[str, Any]:
         # evidence that the network was used.
         "network_used": _network_was_used(run_directory),
         "large_run_confirmed": bool(getattr(args, "confirm_large_run", False)),
-        "workers": config.workers,
+        "workers": workers,
         "output_root": str(output_root),
         "output_root_created": (not output_root_existed) and output_root.exists(),
         "reproduction_run_directory": run_directory,
         "reproduction_status": summary.get("status"),
         "selected_repository_count": len(selected),
     })
-    # Observed, never assumed: a reproduction run directory on disk is the
-    # evidence that this invocation wrote something. Reporting a constant here
-    # was how the command came to claim it "wrote nothing" after writing a
-    # complete run tree.
     payload["wrote_anything"] = bool(
-        run_directory and Path(run_directory).exists()
+        payload["output_root_created"] or (run_directory and Path(run_directory).exists())
     )
     return payload
 
@@ -387,31 +487,31 @@ def _network_was_used(run_directory: str | None) -> bool | None:
     """
     if not run_directory:
         return None
-    try:
-        import json
+    from archlens_json import ARTIFACT_JSON_LIMITS, load_file
 
-        analysis = json.loads(
-            (Path(run_directory) / "analysis.json").read_text(encoding="utf-8")
-        )
+    try:
+        analysis = load_file(Path(run_directory) / "analysis.json",
+                             limits=ARTIFACT_JSON_LIMITS, expect=list)
     except (OSError, ValueError):
         return None
-    observed = [
-        (item.get("acquisition") or {}).get("network_contacted")
-        for item in analysis
-        if isinstance(item, dict)
-    ]
-    recorded = [value for value in observed if isinstance(value, bool)]
-    if not recorded:
-        return None
-    return any(recorded)
+    observations = []
+    for item in analysis:
+        acquisition = item.get("acquisition") if isinstance(item, dict) else None
+        value = acquisition.get("network_contacted") if isinstance(acquisition, dict) else None
+        if value is True:
+            return True
+        observations.append(value)
+    return False if observations and all(value is False for value in observations) else None
 
 
 def _check(name: str, outcome: str, detail: str | None = None) -> dict[str, Any]:
     return {"check": name, "outcome": outcome, "detail": detail}
 
 
-def preflight(view) -> dict[str, Any]:
+def preflight(view, *, cache_root: Path | None = None) -> dict[str, Any]:
     """Assess one run. Performs no writes, no network access, and no metrics."""
+    from validation.artifact_io.input_ledger import input_disagreement
+
     checks: list[dict[str, Any]] = []
     blockers: list[dict[str, str]] = []
 
@@ -419,6 +519,8 @@ def preflight(view) -> dict[str, Any]:
         blockers.append({"check": check, "detail": detail})
 
     # -- structural and schema validity ------------------------------------
+    normalized = view.normalized_input
+    view.benchmark_qualification
     if view.structural_errors:
         checks.append(_check(
             "structural_validity", FAILED,
@@ -478,6 +580,8 @@ def preflight(view) -> dict[str, Any]:
     ):
         if recorded is None:
             checks.append(_check(name, NOT_EVALUABLE, "not recorded in the manifest"))
+            if name == "metric_contract_version":
+                block(name, "cannot establish metric compatibility without a contract")
         elif recorded == current:
             checks.append(_check(name, PASSED, str(recorded)))
         else:
@@ -495,6 +599,8 @@ def preflight(view) -> dict[str, Any]:
             import hashlib
 
             current_hash = hashlib.sha256(POLICY_PATH.read_bytes()).hexdigest()
+            if current_hash != policy_hash:
+                block("exclusion_policy_sha256", "exclusion policy bytes change the measured population")
             checks.append(_check(
                 "exclusion_policy_sha256",
                 PASSED if current_hash == policy_hash else FAILED,
@@ -503,48 +609,81 @@ def preflight(view) -> dict[str, Any]:
             ))
         except OSError:
             checks.append(_check("exclusion_policy_sha256", NOT_EVALUABLE, "policy unreadable"))
+            block("exclusion_policy_sha256", "the current exclusion policy is unreadable")
     else:
         checks.append(_check("exclusion_policy_sha256", NOT_EVALUABLE, "not recorded"))
+        block("exclusion_policy_sha256", "the recorded exclusion policy is unknown")
+
+    runtime = AnalysisConfig.from_env(cache_root=cache_root)
+    try:
+        mode = _measurement_settings(manifest, runtime)
+    except ValueError as exc:
+        checks.append(_check("measurement_settings", FAILED, str(exc)))
+        block("measurement_settings", str(exc))
+    else:
+        checks.append(_check(
+            "measurement_settings", PASSED,
+            f"execution_mode={mode}, full_inventory={runtime.full_inventory}, "
+            f"max_source_file_size_bytes={runtime.max_source_file_size_bytes}",
+        ))
 
     # -- profiler revision --------------------------------------------------
-    profiler_sha = view.environment.get("profiler_git_commit_sha")
+    # A recorded revision is useful provenance, but does not check the
+    # installed evaluator, Python, dependencies or parser build on this host.
+    profiler_sha = _commit(view.environment.get("profiler_git_commit_sha"))
     if profiler_sha:
-        checks.append(_check("profiler_revision", PASSED, str(profiler_sha)))
+        checks.append(_check(
+            "profiler_revision", ADVISORY,
+            f"recorded {profiler_sha}, evaluator and environment equality unverified",
+        ))
     else:
-        # This is what makes exact_environment_ready unreachable. It is a
-        # limitation of the recorded run, not a defect in this check.
         checks.append(_check(
             "profiler_revision", NOT_EVALUABLE,
-            "profiler_git_commit_sha is null; the original run has no immutable "
-            "revision, so exact-environment reproduction cannot be claimed",
+            "no immutable revision recorded for the original evaluator",
         ))
 
-    # -- normalized input population ---------------------------------------
-    normalized = view.normalized_input
-    if normalized is None:
+    # -- normalized input population and immutable replay sources ------------
+    issue = input_disagreement(view) if view.finalized and not view.structural_errors else None
+    resolved = _resolved(view) if not issue else {}
+    full = _full_population(view, resolved) if not issue else {}
+    if issue:
+        checks.append(_check("normalized_input_population", FAILED, issue))
+        block("normalized_input_population", issue)
+    elif normalized is None:
         checks.append(_check(
             "normalized_input_population", NOT_EVALUABLE,
-            "normalized_input.csv is absent; only the resolved subset can be "
-            "re-executed",
+            "normalized_input.csv is absent, only the resolved subset can be replayed",
+        ))
+    elif not full:
+        checks.append(_check(
+            "normalized_input_population", NOT_EVALUABLE,
+            "full replay requires a recorded URL and immutable commit for each enabled input",
         ))
     else:
         checks.append(_check(
-            "normalized_input_population", PASSED, f"{len(normalized)} accepted row(s)"
+            "normalized_input_population", PASSED, f"{len(full)} enabled, pinned input(s)"
         ))
 
-    # -- SHA availability ---------------------------------------------------
-    missing_sha = [
-        str(item.get("repository_url"))
-        for item in view.repositories
-        if not (item.get("acquisition") or {}).get("analyzed_commit_sha")
-    ]
-    if missing_sha:
+    checks.append(_check(
+        "analyzed_sha_availability",
+        PASSED if resolved and len(resolved) == len(view.repositories) else NOT_EVALUABLE,
+        f"{len(resolved)} of {len(view.repositories)} result(s) have a replayable analyzed commit",
+    ))
+    if issue:
+        checks.append(_check("replayable_sources", NOT_EVALUABLE, "input evidence is inconsistent"))
+    elif not resolved and not full:
+        reason = (
+            "No replayable input. Reproduction requires a recorded remote URL and immutable "
+            "commit. For local snapshots, run 'metrolith analyze' on the original bytes and "
+            "compare the recorded scope hashes. A worktree HEAD cannot restore local changes."
+        )
+        checks.append(_check("replayable_sources", FAILED, reason))
+        block("replayable_sources", reason)
+    elif not resolved:
         checks.append(_check(
-            "analyzed_sha_availability", NOT_EVALUABLE,
-            f"{len(missing_sha)} repository/repositories have no analyzed SHA",
+            "replayable_sources", ADVISORY,
+            "only --scope full is available, using the original input pins",
         ))
-    else:
-        checks.append(_check("analyzed_sha_availability", PASSED))
 
     # -- qualification registry identity -----------------------------------
     # A qualified run is only reproducible AS a qualified run if the exact
@@ -554,8 +693,8 @@ def preflight(view) -> dict[str, Any]:
     # forward, because those were adjudicated against a specific revision and
     # scope that a reproduction has not yet re-established.
     if view.qualification_mode == "benchmark_qualified":
-        registry = view.manifest.get("qualification_registry") or {}
-        digest = registry.get("registry_sha256")
+        registry = view.manifest.get("qualification_registry")
+        digest = registry.get("registry_sha256") if isinstance(registry, Mapping) else None
         if digest:
             checks.append(_check(
                 "qualification_registry_identity", PASSED,
@@ -585,7 +724,7 @@ def preflight(view) -> dict[str, Any]:
         ))
 
     # -- offline cache readiness -------------------------------------------
-    checks.append(_offline_cache_check(view))
+    checks.append(_offline_cache_check(runtime.cache_root, full or resolved))
 
     # -- output feasibility -------------------------------------------------
     checks.append(_check(
@@ -596,9 +735,8 @@ def preflight(view) -> dict[str, Any]:
 
     state = _assurance_state(
         blockers=blockers,
-        readable=compatibility.readable and not view.structural_errors,
-        has_normalized=normalized is not None,
-        has_profiler_sha=bool(profiler_sha),
+        readable=compatibility.readable and not view.structural_errors and not issue,
+        full_population=bool(full),
     )
 
     return {
@@ -614,6 +752,7 @@ def preflight(view) -> dict[str, Any]:
         "network_used": False,
         "large_run_confirmed": False,
         "workers": None,
+        "selected_repository_count": None,
         # Preflight really is read-only by contract, so this constant is a true
         # statement here. `execute()` replaces it with an observed value.
         "wrote_anything": False,
@@ -626,21 +765,18 @@ def preflight(view) -> dict[str, Any]:
     }
 
 
-def _offline_cache_check(view) -> dict[str, Any]:
+def _offline_cache_check(cache: Path, wanted: Mapping[str, str]) -> dict[str, Any]:
     """Verify cached Git objects with a read-only command.
 
     ``git cat-file -e`` is explicitly permitted (plan section 16.3): it inspects
     the object database and writes nothing.
     """
-    cache_root = (view.manifest.get("effective_configuration") or {}).get("cache_root")
-    if not cache_root:
-        return _check("offline_cache_readiness", NOT_EVALUABLE, "no cache root recorded")
-
-    cache = Path(cache_root)
+    if not wanted:
+        return _check("offline_cache_readiness", NOT_EVALUABLE, "no replayable commits")
     if not cache.is_dir():
         return _check(
             "offline_cache_readiness", NOT_EVALUABLE,
-            "the recorded cache root does not exist on this machine",
+            "the configured cache root does not exist on this machine",
         )
 
     # The cache root holds one bare mirror per repository (`r_<digest>.git`); it
@@ -650,18 +786,11 @@ def _offline_cache_check(view) -> dict[str, Any]:
     # mirror inspected here is the one a reproduction would actually read.
     from modules.acquisition import cache_path_for_url
 
-    wanted = [
-        (str(item.get("repository_url") or ""),
-         (item.get("acquisition") or {}).get("analyzed_commit_sha"))
-        for item in view.repositories
-    ]
-    wanted = [(url, sha) for url, sha in wanted if url and sha]
-    if not wanted:
-        return _check("offline_cache_readiness", NOT_EVALUABLE, "no analyzed SHAs recorded")
+    from modules.local_source import local_git_environment
 
     missing: list[str] = []
     unresolved: list[str] = []
-    for url, sha in wanted:
+    for url, sha in wanted.items():
         mirror = cache_path_for_url(cache, url)
         if not mirror.is_dir():
             # No mirror for this repository: the question is unanswerable here,
@@ -672,7 +801,7 @@ def _offline_cache_check(view) -> dict[str, Any]:
             completed = subprocess.run(
                 ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
                 cwd=str(mirror), capture_output=True,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                env={**local_git_environment(), "GIT_TERMINAL_PROMPT": "0"},
                 timeout=30, check=False,
             )
         except (OSError, subprocess.SubprocessError):
@@ -700,25 +829,16 @@ def _offline_cache_check(view) -> dict[str, Any]:
         )
     return _check(
         "offline_cache_readiness", PASSED,
-        f"all {len(wanted)} analyzed commit(s) present in their own mirror",
+        f"all {len(wanted)} pinned commit(s) present in their own mirror",
     )
 
 
-def _assurance_state(
-    *, blockers, readable: bool, has_normalized: bool, has_profiler_sha: bool
-) -> str:
+def _assurance_state(*, blockers, readable: bool, full_population: bool) -> str:
     if not readable:
         return STATE_INVALID
     if blockers:
         return STATE_NOT_REPRODUCIBLE
-    if not has_normalized:
-        # An older run without the ledger can only re-execute what resolved.
-        return STATE_SUBSET
-    if not has_profiler_sha:
-        # Exact is unreachable without an immutable revision, however complete
-        # everything else is.
-        return STATE_COMPATIBLE
-    return STATE_EXACT
+    return STATE_COMPATIBLE if full_population else STATE_SUBSET
 
 
 def _tri_state(value: Any) -> str:
@@ -731,8 +851,8 @@ def _tri_state(value: Any) -> str:
 def _execution_lines(payload: dict[str, Any]) -> list[str]:
     """Report what the execution actually did, from observed state."""
     lines = [
-        "This invocation RE-EXECUTED the run. It was not read-only: it created "
-        "worktrees, ran parsers, and wrote a new run directory.",
+        ("This invocation attempted re-execution and failed." if payload.get("execution_error")
+         else "This invocation RE-EXECUTED the selected input."),
         "",
         "Execution:",
         f"  mode:                    {payload.get('mode')}",

@@ -26,6 +26,8 @@ measurement-equivalent across languages.
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+from heapq import nsmallest
 from typing import Any, Iterable, Mapping, Sequence
 
 #: The run measured complexity and every measured file succeeded.
@@ -409,25 +411,63 @@ def cognitive_aggregate(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     When nothing is measurable every figure is null, including the count, so an
     empty population never renders as a measured zero.
     """
-    values: list[int] = []
-    for row in rows:
-        value = row.get("cognitive_complexity")
-        if value is None or value == "":
-            continue
-        try:
-            values.append(int(value))
-        except (TypeError, ValueError):
-            continue
+    return aggregate_cognitive_values(row.get("cognitive_complexity") for row in rows)
 
-    if not values:
+
+def ledger_integer(value: Any) -> int | None:
+    """Read an integer or its CSV representation without coercing flags or fractions."""
+    if type(value) is int:
+        return value
+    if isinstance(value, str) and value:
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    return None
+
+
+def aggregate_cognitive_values(measurements: Iterable[Any]) -> dict[str, Any]:
+    """Summarize measured values, retaining zeros and exact multiplicities."""
+    counts = Counter(n for raw in measurements if (n := ledger_integer(raw)) is not None)
+    return _cognitive_counts(counts)
+
+
+def _cognitive_counts(counts: Counter[int]) -> dict[str, Any]:
+    if not counts:
         return {name: None for name in COGNITIVE_AGGREGATE_FIELDS}
+    size = counts.total()
+    total = sum(value * count for value, count in counts.items())
+    # Find the lower median directly in the ordered frequency table.
+    rank = (size + 1) // 2
+    for value in sorted(counts):
+        rank -= counts[value]
+        if rank <= 0:
+            break
     return {
-        "cognitive_callable_count": len(values),
-        "cognitive_complexity_total": sum(values),
-        "cognitive_complexity_mean": round(sum(values) / len(values), 4),
-        "cognitive_complexity_median": lower_median(values),
-        "cognitive_complexity_max": max(values),
+        "cognitive_callable_count": size,
+        "cognitive_complexity_total": total,
+        "cognitive_complexity_mean": round(total / size, 4),
+        "cognitive_complexity_median": value,
+        "cognitive_complexity_max": max(counts),
     }
+
+
+class CognitiveCounts:
+    """Exact counts for one subject and each observed language."""
+
+    def __init__(self) -> None:
+        self.combined: Counter[int] = Counter()
+        self.by_language: dict[str, Counter[int]] = defaultdict(Counter)
+
+    def add(self, row: Mapping[str, Any]) -> None:
+        language = row.get("detected_language")
+        # Retain a language even when every measurement for it is unavailable.
+        subgroup = self.by_language[str(language)] if language else None
+        value = ledger_integer(row.get("cognitive_complexity"))
+        if value is not None:
+            self.combined[value] += 1
+            if subgroup is not None:
+                subgroup[value] += 1
 
 
 def lower_median(values: Sequence[int]) -> int | None:
@@ -444,24 +484,23 @@ def lower_median(values: Sequence[int]) -> int | None:
 
 def cognitive_presentation(
     result: Mapping[str, Any],
-    rows: Sequence[Mapping[str, Any]] = (),
+    rows: Iterable[Mapping[str, Any]] | CognitiveCounts = (),
 ) -> dict[str, Any]:
     """Everything a renderer needs for one repository's cognitive figures."""
     state = cognitive_state_of(result)
     evaluable = state in COGNITIVE_EVALUABLE_STATES
-    aggregate = cognitive_aggregate(rows) if evaluable else {
+    counts = rows if isinstance(rows, CognitiveCounts) else CognitiveCounts()
+    if evaluable and not isinstance(rows, CognitiveCounts):
+        for row in rows:
+            counts.add(row)
+    aggregate = _cognitive_counts(counts.combined) if evaluable else {
         name: None for name in COGNITIVE_AGGREGATE_FIELDS
     }
 
     by_language: dict[str, list[dict[str, Any]]] = {}
     if evaluable:
-        grouped: dict[str, list[Mapping[str, Any]]] = {}
-        for row in rows:
-            language = row.get("detected_language")
-            if language:
-                grouped.setdefault(str(language), []).append(row)
-        for language, language_rows in sorted(grouped.items()):
-            values = cognitive_aggregate(language_rows)
+        for language, language_counts in sorted(counts.by_language.items()):
+            values = _cognitive_counts(language_counts)
             by_language[language] = [
                 {
                     "field": field,
@@ -543,25 +582,19 @@ RANKING_FIELDS: tuple[tuple[str, str], ...] = (
 
 
 def rank_callables(
-    rows: Sequence[Mapping[str, Any]], field: str, *, limit: int = 10
+    rows: Iterable[Mapping[str, Any]], field: str, *, limit: int = 10
 ) -> list[Mapping[str, Any]]:
     """Top rows by one published field. Ties broken deterministically.
 
     A row whose value is unavailable is not ranked at all — ranking it would
     require treating an absent measurement as a number.
     """
-    def numeric(row: Mapping[str, Any]) -> int | None:
-        value = row.get(field)
-        if value is None or value == "":
-            return None
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
 
-    ranked = [(numeric(row), row) for row in rows]
-    ranked = [(value, row) for value, row in ranked if value is not None]
-    ranked.sort(
+    # Keep only the best rows. nsmallest preserves the original order of
+    # exact ties, matching a stable sort followed by a prefix slice.
+    ranked = nsmallest(
+        limit,
+        ((value, row) for row in rows if (value := ledger_integer(row.get(field))) is not None),
         key=lambda item: (
             -item[0],
             str(item[1].get("relative_path") or ""),
@@ -569,4 +602,4 @@ def rank_callables(
             str(item[1].get("start_line") or ""),
         )
     )
-    return [row for _value, row in ranked[:limit]]
+    return [row for _value, row in ranked]

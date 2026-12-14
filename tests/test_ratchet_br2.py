@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -23,7 +22,6 @@ from modules.ratchet import (
     RatchetDirection,
     RatchetRule,
     RatchetScope,
-    SourceRunBinding,
     SourceCoordinateEvidence,
     SourceRunEvidence,
     SourceSubjectEvidence,

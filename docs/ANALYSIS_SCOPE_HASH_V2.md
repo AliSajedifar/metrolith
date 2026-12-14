@@ -125,7 +125,12 @@ consequence was a false inequality:
 | Acquisition path | `git_mode` observed | Analyzed bytes |
 |---|---|---|
 | checkout (remote clone) | `100644` | identical |
-| `git archive` materialization | *(none — not a Git repository)* | identical |
+| Historical `git archive` materialization | *(none — not a Git repository)* | identical |
+
+This example predates direct tree reads for local revisions. Current local
+revision capture verifies the Git blobs and keeps archive attributes from
+changing the file set or contents. The hash construction stays at 2.0.0.
+Selection or byte differences still change the digest.
 
 Two source modes at the **same commit**, analyzing **byte-identical** regular
 files, produced two different digests — because one materialization can observe

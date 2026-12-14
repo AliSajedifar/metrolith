@@ -9,7 +9,7 @@ import re
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 from modules.config import SUPPORTED_LANGUAGES
 from modules.metadata import parse_github_repo
@@ -88,6 +88,10 @@ class RepositorySpec:
             self.commit_sha,
             self.enabled,
             self.notes,
+            self.local_path,
+            self.revision,
+            self.tracked_only,
+            self.subject_key,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -120,6 +124,14 @@ def _normalize_language(value: str) -> str | None:
     return normalized
 
 
+def normalize_remote_commit(value: str) -> str:
+    """Apply the same GitHub commit-ID rules to CSV, CLI and batch overrides."""
+    commit = value.strip().lower()
+    if not SHA_PATTERN.fullmatch(commit):
+        raise ValueError("commit_sha must contain 7 to 40 hexadecimal characters")
+    return commit
+
+
 def _parse_row(row: dict[str, str | None], path: Path, line: int) -> RepositorySpec:
     missing_values = [name for name in REQUIRED_COLUMNS if not (row.get(name) or "").strip()]
     if missing_values:
@@ -131,9 +143,8 @@ def _parse_row(row: dict[str, str | None], path: Path, line: int) -> RepositoryS
             "architecture_type must be monolith, microservices, or unknown"
         )
     language = _normalize_language(row.get("expected_language") or "")
-    commit = (row.get("commit_sha") or "").strip().lower() or None
-    if commit and not SHA_PATTERN.fullmatch(commit):
-        raise ValueError("commit_sha must contain 7 to 40 hexadecimal characters")
+    raw_commit = (row.get("commit_sha") or "").strip()
+    commit = normalize_remote_commit(raw_commit) if raw_commit else None
     enabled_text = row.get("enabled") or ""
     enabled = True if not enabled_text.strip() else _parse_bool(enabled_text)
     return RepositorySpec(
@@ -148,7 +159,24 @@ def _parse_row(row: dict[str, str | None], path: Path, line: int) -> RepositoryS
     )
 
 
-def parse_repository_rows(path: str | Path) -> list[RepositorySpec]:
+def _input_lines(
+    handle: Iterable[str], path: Path, source_hashes: dict[str, str] | None,
+) -> Iterable[str]:
+    """Record the exact bytes that supply the parsed rows, including BOM and CRLF."""
+    digest = hashlib.sha256() if source_hashes is not None else None
+    for number, line in enumerate(handle):
+        # The stream uses strict UTF-8 and newline="", so re-encoding each
+        # physical line preserves every input byte without a second file read.
+        if digest is not None:
+            digest.update(line.encode("utf-8"))
+        yield line.removeprefix("\ufeff") if number == 0 else line
+    if digest is not None and source_hashes is not None:
+        source_hashes[str(path)] = digest.hexdigest()
+
+
+def parse_repository_rows(
+    path: str | Path, *, source_hashes: dict[str, str] | None = None,
+) -> list[RepositorySpec]:
     """Parse and validate every row, **without** deduplicating or filtering.
 
     This is the complete accepted population in source order. It exists because
@@ -167,15 +195,22 @@ def parse_repository_rows(path: str | Path) -> list[RepositorySpec]:
     errors: list[str] = []
     parsed: list[RepositorySpec] = []
     try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            _validate_headers(tuple(reader.fieldnames or ()))
-            for line, row in enumerate(reader, start=2):
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.reader(_input_lines(handle, path, source_hashes), strict=True)
+            columns = tuple(next(reader, ()))
+            _validate_headers(columns)
+            next_line = reader.line_num + 1
+            for values in reader:
+                line, next_line = next_line, reader.line_num + 1
+                if not values:
+                    continue
                 try:
-                    parsed.append(_parse_row(row, path, line))
+                    if len(values) > len(columns):
+                        raise ValueError("too many values for the declared CSV columns")
+                    parsed.append(_parse_row(dict(zip(columns, values)), path, line))
                 except ValueError as exc:
                     errors.append(f"{path}:{line}: {exc}")
-    except csv.Error as exc:
+    except (csv.Error, UnicodeDecodeError) as exc:
         errors.append(f"{path}: malformed CSV: {exc}")
     if errors:
         raise InputValidationError(errors)
@@ -202,79 +237,57 @@ def _validate_headers(headers: tuple[str, ...]) -> None:
         raise InputValidationError(header_errors)
 
 
+def duplicate_representatives(
+    specs: Sequence[RepositorySpec], keys: Iterable[str] | None = None,
+) -> dict[int, int]:
+    """Map each identical duplicate to its first row. Reject conflicting requests."""
+    identities = keys if keys is not None else (spec.url.lower() for spec in specs)
+    first: dict[str, int] = {}
+    duplicates: dict[int, int] = {}
+    conflicts: list[str] = []
+    for index, (spec, key) in enumerate(zip(specs, identities, strict=True)):
+        previous_index = first.setdefault(key, index)
+        if previous_index == index:
+            continue
+        previous = specs[previous_index]
+        if previous.scientific_fields() != spec.scientific_fields():
+            conflicts.append(
+                f"conflicting duplicate {spec.url or key} at {previous.input_file}:{previous.input_line} "
+                f"and {spec.input_file}:{spec.input_line}"
+            )
+        else:
+            duplicates[index] = previous_index
+    if conflicts:
+        raise InputValidationError(conflicts)
+    return duplicates
+
+
+def _select_rows(
+    parsed: list[RepositorySpec], *, include_disabled: bool, preserve_duplicates: bool,
+    diagnostics: dict[str, int] | None,
+) -> list[RepositorySpec]:
+    duplicates = duplicate_representatives(parsed)
+    if diagnostics is not None:
+        diagnostics["duplicate_rows_dropped"] = 0 if preserve_duplicates else len(duplicates)
+    return [
+        spec for index, spec in enumerate(parsed)
+        if (include_disabled or spec.enabled) and (preserve_duplicates or index not in duplicates)
+    ]
+
+
 def load_repositories_csv(
     path: str | Path,
     include_disabled: bool = False,
     *,
     diagnostics: dict[str, int] | None = None,
+    preserve_duplicates: bool = False,
+    source_hashes: dict[str, str] | None = None,
 ) -> list[RepositorySpec]:
-    """Validate, normalize, deduplicate, and return canonical input rows."""
-    path = Path(path)
-    if not path.is_file():
-        raise FileNotFoundError(f"Repository input does not exist: {path}")
-    errors: list[str] = []
-    parsed: list[RepositorySpec] = []
-    try:
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.DictReader(handle)
-            headers = tuple(reader.fieldnames or ())
-            unknown_columns = sorted(
-                str(name) for name in headers if name not in CSV_COLUMNS
-            )
-            duplicate_columns = sorted(
-                {name for name in headers if headers.count(name) > 1}
-            )
-            header_errors = []
-            if unknown_columns:
-                header_errors.append(
-                    "unknown column(s): "
-                    + ", ".join(unknown_columns)
-                    + "; expected headers: "
-                    + ", ".join(CSV_COLUMNS)
-                )
-            if duplicate_columns:
-                header_errors.append(
-                    "duplicate column(s): " + ", ".join(duplicate_columns)
-                )
-            missing_columns = [name for name in REQUIRED_COLUMNS if name not in headers]
-            if missing_columns:
-                header_errors.append(
-                    "missing required column(s): " + ", ".join(missing_columns)
-                )
-            if header_errors:
-                raise InputValidationError(header_errors)
-            for line, row in enumerate(reader, start=2):
-                try:
-                    parsed.append(_parse_row(row, path, line))
-                except ValueError as exc:
-                    errors.append(f"{path}:{line}: {exc}")
-    except csv.Error as exc:
-        errors.append(f"{path}: malformed CSV: {exc}")
-    if errors:
-        raise InputValidationError(errors)
-
-    unique: list[RepositorySpec] = []
-    by_url: dict[str, RepositorySpec] = {}
-    conflicts: list[str] = []
-    duplicate_rows_dropped = 0
-    for spec in parsed:
-        key = spec.url.lower()
-        previous = by_url.get(key)
-        if previous is None:
-            by_url[key] = spec
-            unique.append(spec)
-        elif previous.scientific_fields() != spec.scientific_fields():
-            conflicts.append(
-                f"conflicting duplicate {spec.url} at {previous.input_file}:{previous.input_line} "
-                f"and {spec.input_file}:{spec.input_line}"
-            )
-        else:
-            duplicate_rows_dropped += 1
-    if conflicts:
-        raise InputValidationError(conflicts)
-    if diagnostics is not None:
-        diagnostics["duplicate_rows_dropped"] = duplicate_rows_dropped
-    return [spec for spec in unique if include_disabled or spec.enabled]
+    """Validate all rows, retaining identical duplicates only for population ledgers."""
+    return _select_rows(
+        parse_repository_rows(path, source_hashes=source_hashes), include_disabled=include_disabled,
+        preserve_duplicates=preserve_duplicates, diagnostics=diagnostics,
+    )
 
 
 def _infer_legacy_labels(path: Path) -> tuple[str, str | None]:
@@ -298,6 +311,8 @@ def load_legacy_txt(
     paths: Iterable[str | Path],
     *,
     diagnostics: dict[str, int] | None = None,
+    preserve_duplicates: bool = False,
+    source_hashes: dict[str, str] | None = None,
 ) -> list[RepositorySpec]:
     """Load deprecated filename-labeled TXT lists with conflict detection."""
     specs: list[RepositorySpec] = []
@@ -312,48 +327,32 @@ def load_legacy_txt(
         except InputValidationError as exc:
             errors.extend(exc.errors)
             continue
-        for line, raw in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
-            value = raw.strip()
-            if not value or value.startswith("#"):
-                continue
-            try:
-                url = canonicalize_github_url(value)
-            except ValueError as exc:
-                errors.append(f"{path}:{line}: {exc}: {value}")
-                continue
-            specs.append(
-                RepositorySpec(
-                    url=url,
-                    architecture_type=architecture,
-                    expected_language=language,
-                    enabled=True,
-                    input_file=str(path),
-                    input_line=line,
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            for line, raw in enumerate(_input_lines(handle, path, source_hashes), start=1):
+                value = raw.strip()
+                if not value or value.startswith("#"):
+                    continue
+                try:
+                    url = canonicalize_github_url(value)
+                except ValueError as exc:
+                    errors.append(f"{path}:{line}: {exc}: {value}")
+                    continue
+                specs.append(
+                    RepositorySpec(
+                        url=url,
+                        architecture_type=architecture,
+                        expected_language=language,
+                        enabled=True,
+                        input_file=str(path),
+                        input_line=line,
+                    )
                 )
-            )
     if errors:
         raise InputValidationError(errors)
-    by_url: dict[str, RepositorySpec] = {}
-    unique: list[RepositorySpec] = []
-    conflicts: list[str] = []
-    duplicate_rows_dropped = 0
-    for spec in specs:
-        previous = by_url.get(spec.url.lower())
-        if previous is None:
-            by_url[spec.url.lower()] = spec
-            unique.append(spec)
-        elif previous.scientific_fields() != spec.scientific_fields():
-            conflicts.append(
-                f"conflicting legacy duplicate {spec.url}: "
-                f"{previous.architecture_type} vs {spec.architecture_type}"
-            )
-        else:
-            duplicate_rows_dropped += 1
-    if conflicts:
-        raise InputValidationError(conflicts)
-    if diagnostics is not None:
-        diagnostics["duplicate_rows_dropped"] = duplicate_rows_dropped
-    return unique
+    return _select_rows(
+        specs, include_disabled=True, preserve_duplicates=preserve_duplicates,
+        diagnostics=diagnostics,
+    )
 
 
 def write_repositories_csv(specs: Iterable[RepositorySpec], output_path: str | Path) -> Path:

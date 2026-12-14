@@ -13,7 +13,7 @@ import pipeline
 from modules import core_metrics
 from modules.acquisition import AcquiredRepository, AcquisitionError, AcquisitionRecord, _run_git
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from modules.core_metrics import compute_repository_metrics
 from modules.inventory import RepositoryInventory
 from modules.repository_input import RepositorySpec, load_repositories_csv
@@ -328,7 +328,7 @@ class EnvironmentAndArtifactRegressionTests(unittest.TestCase):
 
         with (
             patch("modules.benchmark_runner.acquire_repository", fail_acquisition),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             summary = run_benchmark(
                 repository_specs=[spec],
@@ -365,7 +365,7 @@ class EnvironmentAndArtifactRegressionTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(completed.stdout.strip(), "Metrolith 4.0.1")
+        self.assertEqual(completed.stdout.strip(), f"Metrolith {PROGRAM_VERSION}")
 
     def test_analyze_command_exists_with_the_local_analysis_surface(self):
         """Superseded by B1: `analyze` is now an approved command.

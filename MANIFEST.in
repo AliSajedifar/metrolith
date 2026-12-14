@@ -1,5 +1,9 @@
 include CITATION.cff README.md CHANGELOG.md LICENSE pyproject.toml MANIFEST.in .gitattributes .gitignore
 recursive-include docs *.md *.yml
+include modules/evolution/review.css modules/evolution/review.js
+include modules/sensitivity/review.css modules/sensitivity/review.js
+include modules/backtest/review.css modules/backtest/review.js
+include modules/lineage/review.css modules/lineage/review.js
 recursive-include docs/assets *.png
 recursive-include input README.md
 recursive-include examples *.py *.js *.csv *.json *.md

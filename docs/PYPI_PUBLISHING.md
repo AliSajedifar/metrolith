@@ -1,5 +1,24 @@
 # PyPI publication record and future releases
 
+## Preparing 4.1.0
+
+Metrolith 4.1.0 is a release candidate in this source tree. The section below
+records the previous public version. A successful local build or preparation
+job does not publish a file, approve an upload or create a tag.
+
+## Completed 4.0.1 publication
+
+[Metrolith 4.0.1](https://pypi.org/project/metrolith/4.0.1/) was published on
+**2026-09-15 UTC** from `bb04e053ad35d6940779eaf1fd37a23b436c4ed5` in
+[run 34944902313](https://github.com/AliSajedifar/metrolith/actions/runs/34944902313).
+The [PyPI release metadata](https://pypi.org/pypi/metrolith/4.0.1/json)
+and the downloaded files identify this baseline.
+
+| File | Bytes | SHA-256 |
+|---|---:|---|
+| `metrolith-4.0.1-py3-none-any.whl` | 1,012,121 | `f4e62135b24aa1c3a932776844e960a76e66b10133f16af3570980f8fe29172d` |
+| `metrolith-4.0.1.tar.gz` | 9,395,016 | `002468f5663b019251e09ce8cdfb68242efd46520519c06f2ca1c73b2939ff7f` |
+
 ## Completed 4.0.0 publication
 
 [Metrolith 4.0.0](https://pypi.org/project/metrolith/4.0.0/) was published to
@@ -35,7 +54,7 @@ published 4.0.0. Source metadata now links the website; published metadata remai
 as uploaded. Carry revised documentation into a separately approved new version.
 Do not re-upload, delete, yank or cosmetically relabel the existing files.
 
-## Existing workflow: reviewed 4.0.1 patch
+## Manual workflow for 4.1.0
 
 [`publish-pypi.yml`](../.github/workflows/publish-pypi.yml) is manual, restricted
 to this repository's `main`, with `publish` defaulting to false. Its protected
@@ -43,28 +62,32 @@ to this repository's `main`, with `publish` defaulting to false. Its protected
 has `id-token: write`; that job downloads its own run's exact artifact by ID and
 verifies manifest/file hashes before the pinned PyPA publishing action.
 
-The workflow is narrowly updated for 4.0.1: preparation pins its reviewed
-362-member installed payload and genuine ProducerIdentity; upload authenticates
-the two published 4.0.0 hashes above and requires 4.0.1 to be absent. Network
-failures, an unexpected baseline, or an existing version fail closed. This
-allows no replacement, automatic retry, or arbitrary version selection.
-The owner personally reviews the exact same-run candidates at the unchanged
-`pypi` environment gate. The runtime includes the current documentation payload
-and accepted invocation-local Python token preparation correction.
+Preparation checks 441 runtime members, the reviewed installed payload
+digest and the ProducerIdentity from an actual local Run. It builds from a
+clean Git export using CPython 3.13.9 and locked tools, builds the wheel from
+the sdist, checks wheel members against source bytes, validates both archives
+with strict Twine, and runs the installed tutorial. It also measures the
+bundled Git example and reopens evolution, sensitivity, backtest and lineage
+JSON as offline HTML outside the checkout.
 
-The original preparation used CPython 3.13.9, hash-locked tooling, standalone
-sdist/wheel builds, strict Twine, documentation/publication-boundary tests and a
-tiny installed example. This bounded scope is not full engine qualification.
-The separate `ci.yml` invokes `tools/release_verify.py` on Windows and Ubuntu.
+The upload job checks the repository, source commit, run, attempt, preparation
+results, filenames, wheel metadata, sizes and digests before consulting PyPI.
+It requires both non-yanked 4.0.1 files above and an unused 4.1.0 version.
+An unexpected baseline, network error or existing version stops the job.
+There is no automatic retry or replacement.
+
+The owner reviews the exact same-run artifacts at the `pypi` environment
+gate. The separate `ci.yml` invokes `tools/release_verify.py` on Windows
+and Ubuntu. Run full verification on the source intended for publication.
 
 ## Future release procedure
 
 1. Obtain approval for the new version and exact intended source. Follow the
    [release checklist](PUBLIC_RELEASE_CHECKLIST.md), including deliberate full
    qualification and review of new documentation and installed data identities.
-2. For any later release, review and update the frozen patch publisher before
-   using it: version/file expectations, reviewed baseline identities, and safe
-   existing-project/new-version checks all need explicit treatment. Preserve
+2. For any later release, review the frozen publisher before use. Update
+   version and file expectations, installed payload and producer digests,
+   baseline identities and unused-version checks together. Preserve
    fail-closed behavior, immutable artifact binding and approval separation.
 3. Confirm the owner's PyPI Trusted Publisher and GitHub `pypi` environment
    controls: repository `AliSajedifar/metrolith`, workflow `publish-pypi.yml`,

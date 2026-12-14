@@ -9,18 +9,18 @@ import hashlib
 import json
 import re
 from collections import Counter
-from pathlib import Path, PurePosixPath
-from types import SimpleNamespace
-from typing import Any, Iterable
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Callable, Iterable
 
 if __package__:
     from .independent_inventory_check import BatchReader, cache_for, tree_entries
 else:
     from independent_inventory_check import BatchReader, cache_for, tree_entries
 
-# Imported only for the observed/actual side of the comparison. Expected counts
-# below are produced by separate traversal code in this file.
-from modules.core_metrics import ParserRegistry, _analyze_file
+from modules.source_frontend import ParserRegistry
+from validation.artifact_io.names import artifact_slug
+from validation.scripts.observed_file_metrics import FileObservations
 
 
 def iter_nodes(node: Any) -> Iterable[Any]:
@@ -59,7 +59,7 @@ def node_text(node: Any, source: bytes) -> str:
 
 
 def expected_python(source: bytes) -> tuple[int, int, dict[str, int], bool]:
-    tree = ast.parse(source.decode("utf-8", errors="replace"))
+    tree = ast.parse(source)
     secondary = Counter()
 
     def visit_body(body: list[ast.stmt], scope: str) -> tuple[int, int]:
@@ -208,8 +208,13 @@ def independent_expected(language: str, extension: str, source: bytes):
     return expected_tree(language, extension, source)
 
 
-def choose_samples(records: list[dict[str, Any]], contents: dict[str, bytes], primary: str) -> list[tuple[str, str]]:
-    included = [item for item in records if item["included_in_metrics"] and item["detected_language"] == primary]
+def choose_samples(
+    records: list[dict[str, Any]], read: Callable[[str], bytes], primary: str,
+) -> list[tuple[str, str]]:
+    included = [
+        item for item in records if item["included_in_metrics"]
+        and not item.get("oversized") and item["detected_language"] == primary
+    ]
     excluded = [item for item in records if item["is_source"] and not item["included_in_metrics"] and item["detected_language"] == primary]
     chosen: list[tuple[str, str]] = []
 
@@ -222,17 +227,49 @@ def choose_samples(records: list[dict[str, Any]], contents: dict[str, bytes], pr
     add(max(included, key=lambda item: item.get("size_bytes") or 0, default=None), "large included file")
     framework = re.compile(rb"(?i)(controller|router|route|endpoint|fastapi|flask|django|spring|react|component|handler)")
     constructs = re.compile(rb"(?i)(class\s+|struct\s*\{|interface\s+|constructor\s*\(|__init__|=>|func\s+\(|lambda)")
-    add(next((item for item in included if framework.search(contents.get(item["relative_path"], b""))), None), "framework-heavy construct")
-    add(next((item for item in included if constructs.search(contents.get(item["relative_path"], b""))), None), "entity/callable edge constructs")
+    framework_file = construct_file = None
+    for item in included:
+        content = read(item["relative_path"])
+        if not framework_file and framework.search(content):
+            framework_file = item
+        if not construct_file and constructs.search(content):
+            construct_file = item
+        if framework_file and construct_file:
+            break
+    add(framework_file, "framework-heavy construct")
+    add(construct_file, "entity/callable edge constructs")
     add(next((item for item in included if item.get("parse_status") in {"partial", "failed"}), None), "parser-error file")
     if len(included) >= 3:
+        ordered = sorted(included, key=lambda item: (item.get("size_bytes") or 0, item["relative_path"]))
         for fraction, label in ((0.25, "lower-size quartile"), (0.5, "median-size file"), (0.75, "upper-size quartile")):
-            ordered = sorted(included, key=lambda item: (item.get("size_bytes") or 0, item["relative_path"]))
             add(ordered[min(int((len(ordered) - 1) * fraction), len(ordered) - 1)], label)
     add(next((item for item in excluded if item["exclusion_reason"] == "test"), None), "excluded test-looking file")
     add(next((item for item in excluded if item["exclusion_reason"] in {"generated", "build_output"}), None), "excluded generated/build file")
     add(next((item for item in excluded if item["exclusion_reason"] in {"vendor", "dependency"}), None), "excluded vendor/dependency file")
     return chosen[:8]
+
+
+def _sample_sources(cache, sha, records, primary):
+    """Inspect one blob at a time, keeping only the selected paths."""
+    objects = {entry["path"]: entry for entry in tree_entries(cache, sha)}
+    by_path = {item["relative_path"]: item for item in records}
+    with closing(BatchReader(cache)) as batch:
+        def read(path):
+            entry = objects.get(path)
+            if not entry or entry["kind"] != "blob" or entry["mode"] == "120000":
+                raise ValueError(f"{path}: expected an ordinary Git blob at {sha}")
+            return batch.read(entry["object_id"])
+
+        samples = choose_samples(records, read, primary)
+        parser_error = next((
+            item for item in records if item["included_in_metrics"] and not item.get("oversized")
+            and item.get("parse_status") in {"partial", "failed"}
+        ), None)
+        if parser_error and all(parser_error["relative_path"] != path for path, _ in samples):
+            samples.append((parser_error["relative_path"], "secondary-language parser-error file"))
+        for path, reason in samples:
+            record = by_path[path]
+            yield record, reason, read(path) if record["included_in_metrics"] else None
 
 
 def main() -> None:
@@ -248,40 +285,18 @@ def main() -> None:
         url = result["repository_url"]
         sha = result["acquisition"]["analyzed_commit_sha"]
         primary = result["metrics"]["primary_language_name"]
-        slug = f"{result['repository_owner']}__{result['repository_name']}"
+        slug = artifact_slug(result)
         inventory = json.loads((run_dir / "file_inventory" / f"{slug}.json").read_text(encoding="utf-8"))
         records = inventory["files"]
         cache = cache_for(args.cache_root.resolve(), url)
-        objects = {entry["path"]: entry for entry in tree_entries(cache, sha)}
-        relevant = [item for item in records if item.get("detected_language") == primary]
-        batch = BatchReader(cache)
-        contents = {}
-        try:
-            for record in relevant:
-                entry = objects.get(record["relative_path"])
-                if entry and entry["kind"] == "blob" and (entry["size"] or 0) <= 5 * 1024 * 1024:
-                    contents[record["relative_path"]] = batch.read(entry["object_id"])
-        finally:
-            batch.close()
-        by_path = {item["relative_path"]: item for item in records}
-        samples = choose_samples(records, contents, primary)
-        # Include a secondary-language parser failure even when expected_language fixes primary.
-        parser_error = next((item for item in records if item.get("parse_status") in {"partial", "failed"}), None)
-        if parser_error and all(parser_error["relative_path"] != path for path, _ in samples):
-            samples.append((parser_error["relative_path"], "secondary-language parser-error file"))
-            entry = objects[parser_error["relative_path"]]
-            reader = BatchReader(cache)
-            try:
-                contents[parser_error["relative_path"]] = reader.read(entry["object_id"])
-            finally:
-                reader.close()
-        for path, selection_reason in samples:
-            record = by_path[path]
-            source = contents.get(path, b"")
+        observations = FileObservations(run_dir, result)
+        for record, selection_reason, source in _sample_sources(cache, sha, records, primary):
+            path = record["relative_path"]
             if not record["included_in_metrics"]:
                 expected_classes = expected_methods = actual_classes = actual_methods = 0
                 expected_secondary = {}
                 expected_has_error = False
+                observation = "excluded"
                 actual_status = "not_applicable_excluded"
                 actual_error = None
             else:
@@ -289,32 +304,30 @@ def main() -> None:
                     expected_classes, expected_methods, expected_secondary, expected_has_error = independent_expected(
                         record["detected_language"], record["extension"], source
                     )
-                except (SyntaxError, ValueError) as exc:
+                except (SyntaxError, ValueError):
                     expected_classes = expected_methods = None
                     expected_secondary = {}
                     expected_has_error = True
-                observed = _analyze_file(
-                    SimpleNamespace(detected_language=record["detected_language"], extension=record["extension"]),
-                    source,
-                    ParserRegistry(),
-                )
-                if observed.entities is None:
-                    actual_classes = actual_methods = None
-                else:
-                    actual_classes = observed.entities["classes"] + observed.entities["records"] + observed.entities["structs"]
-                    actual_methods = observed.entities["module_functions"] + observed.entities["class_methods"] + observed.entities["receiver_methods"]
-                actual_status = observed.status
-                actual_error = observed.error
-            agreement = expected_classes == actual_classes and expected_methods == actual_methods
+                observed = observations.read(record, source)
+                actual_classes = observed["classes_structs"]
+                actual_methods = observed["methods_functions"]
+                actual_status = observed["status"]
+                actual_error = observed["error"]
+                observation = observed["observation"]
+            agreement = (
+                expected_classes is not None and expected_methods is not None
+                and expected_classes == actual_classes and expected_methods == actual_methods
+            )
             comparisons.append({
                 "repository_url": url,
                 "commit_sha": sha,
                 "sample_path": path,
+                "observation": observation,
                 "selection_reason": selection_reason,
                 "language": record["detected_language"],
                 "included_in_metrics": record["included_in_metrics"],
                 "exclusion_reason": record["exclusion_reason"],
-                "content_sha256": hashlib.sha256(source).hexdigest() if source else record.get("content_hash"),
+                "content_sha256": hashlib.sha256(source).hexdigest() if source is not None else record.get("content_hash"),
                 "expected_classes_structs": expected_classes,
                 "actual_classes_structs": actual_classes,
                 "expected_methods_functions": expected_methods,
@@ -327,7 +340,7 @@ def main() -> None:
                 "disagreement_category": None if agreement else ("parser_limitation" if expected_has_error or actual_status != "complete" else "entity_extraction_disagreement"),
             })
     payload = {
-        "method": "stratified independent AST traversal; production _analyze_file used only for observed counts",
+        "method": "Stratified independent AST traversal compared with recorded contributions or labeled legacy remeasurement",
         "sample_count": len(comparisons),
         "agreement_count": sum(item["agreement"] for item in comparisons),
         "disagreement_count": sum(not item["agreement"] for item in comparisons),

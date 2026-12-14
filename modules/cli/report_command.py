@@ -16,11 +16,16 @@ never written.
 
 from __future__ import annotations
 
-from modules.subject import subject_key_of
 import html
 import unicodedata
+from itertools import batched, chain
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
+
+from modules.subject import subject_key_of
+
+if TYPE_CHECKING:
+    from modules.complexity_distribution import CallableSummary
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -157,25 +162,6 @@ def _invalid_artifact_problems(view) -> list[str]:
             f"{view.compatibility.reason}"
         )
     return problems
-
-
-def _atomic_write(destination: Path, text: str) -> int:
-    """Write via a temporary file and one rename, so no partial file is visible."""
-    import os
-    import tempfile
-
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    handle, temporary = tempfile.mkstemp(
-        prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-    )
-    try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-        os.replace(temporary, destination)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-    return len(text.encode("utf-8"))
 
 
 def escape_html(value: Any) -> str:
@@ -350,6 +336,11 @@ def render_report(view) -> str:
         measurement_outcome,
     )
 
+    # Resolve optional authorities before deciding whether the HTML needs
+    # an invalid-artifact banner. Render and exit status must agree.
+    view.benchmark_qualification
+    if view.qualification_mode == "benchmark_qualified":
+        view.repository_level_metrics
     projection = project_run(view)
     results = [dict(item) for item in view.repositories]
     outcome = measurement_outcome(results)
@@ -550,12 +541,13 @@ def render_report(view) -> str:
     # Placed with the repository table rather than with complexity: these are
     # core line counts, recorded since Artifact Schema 1.3.0 and previously
     # published only as `lines_of_code`.
-    parts.extend(_composition_section(view, results))
+    parts.extend(_composition_section(results))
 
     # -- callable complexity -------------------------------------------------
-    parts.extend(_complexity_section(view, results))
-    parts.extend(_cognitive_section(view, results))
-    parts.extend(_distribution_section(view, results))
+    callables = _ReportCallables(view)
+    parts.extend(_complexity_section(view, results, callables.rankings))
+    parts.extend(_cognitive_section(view, results, callables))
+    parts.extend(_distribution_section(results, callables))
 
     # -- caveats ------------------------------------------------------------
     # -- version boundary ---------------------------------------------------
@@ -605,7 +597,43 @@ def render_report(view) -> str:
 RANKING_LIMIT = 10
 
 
-def _cognitive_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]:
+_Rankings = dict[str, list[Mapping[str, Any]]]
+
+
+class _ReportCallables:
+    """Summarize one ledger stream, retaining just a batch and the ranking leaders."""
+
+    def __init__(self, view):
+        from modules.complexity_distribution import summarize_by_subject
+
+        self.rankings: _Rankings | None = None
+        rows: Iterable[Mapping[str, Any]] = ()
+        if view.has_callable_artifact:
+            self.rankings = {}
+            rows = self._ranked_rows(view.stream_callables(), self.rankings)
+        self.by_subject = summarize_by_subject(rows)
+
+    @staticmethod
+    def _ranked_rows(
+        rows: Iterable[Mapping[str, Any]], rankings: _Rankings,
+    ) -> Iterable[Mapping[str, Any]]:
+        from modules import complexity_view
+
+        for batch in batched(rows, 256):
+            for field, _label in complexity_view.RANKING_FIELDS:
+                # The previous top K covers every earlier candidate that could
+                # still win. Put it first so exact ties keep their ledger order.
+                candidates = chain(rankings.get(field, ()), batch)
+                rankings[field] = complexity_view.rank_callables(candidates, field, limit=RANKING_LIMIT)
+            yield from batch
+
+    def for_result(self, result: Mapping[str, Any]) -> CallableSummary:
+        return self.by_subject[subject_key_of(result)]
+
+
+def _cognitive_section(
+    view, results: Sequence[Mapping[str, Any]], callables: _ReportCallables,
+) -> list[str]:
     """Metrolith Cognitive Complexity — its own section, its own state.
 
     Separate from the callable-complexity section because it is a separate
@@ -659,10 +687,11 @@ def _cognitive_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]:
         '<table><thead><tr><th scope="col">Repository</th>'
         '<th scope="col">State</th>' + header + "</tr></thead><tbody>"
     ]
-    for item in results:
-        presented = complexity_view.cognitive_presentation(
-            item, _callable_rows_for(view, item)
-        )
+    summaries = [
+        (item, complexity_view.cognitive_presentation(item, callables.for_result(item).cognitive))
+        for item in results
+    ]
+    for item, presented in summaries:
         cells = "".join(
             _cell(entry["rendered"], numeric=entry["rendered"].replace(".", "", 1).isdigit())
             for entry in presented["aggregate"]
@@ -675,10 +704,7 @@ def _cognitive_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]:
     parts.extend(rows)
 
     # Per-language aggregates, reported separately and never summed.
-    for item in results:
-        presented = complexity_view.cognitive_presentation(
-            item, _callable_rows_for(view, item)
-        )
+    for item, presented in summaries:
         if not presented["by_language"]:
             continue
         parts.append(
@@ -722,25 +748,14 @@ def _cognitive_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]:
     return parts
 
 
-def _callable_rows_for(view, result: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    """Callable rows for one repository, read back through the reader."""
-    if not getattr(view, "has_callable_artifact", False):
-        return []
-    from modules.subject import subject_key_of
-
-    wanted = subject_key_of(dict(result))
-    return [
-        row for row in view.stream_callables()
-        if subject_key_of(dict(row)) == wanted
-    ]
-
-
 #: How many distinct frequency rows the report shows per metric before it says
 #: how many it withheld. A rendering limit, not a measurement one.
 FREQUENCY_ROW_LIMIT = 15
 
 
-def _distribution_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]:
+def _distribution_section(
+    results: Sequence[Mapping[str, Any]], callables: _ReportCallables,
+) -> list[str]:
     """Complexity distributions: percentiles, frequencies and cumulative shares.
 
     Reads the persisted callable rows and reports the shape of the population
@@ -755,9 +770,8 @@ def _distribution_section(view, results: Sequence[Mapping[str, Any]]) -> list[st
     parts: list[str] = ["<h2>Complexity distributions</h2>"]
     parts.append(f"<p>{escape_html(complexity_distribution.PERCENTILE_METHOD)}</p>")
 
-    rows = list(view.stream_callables()) if view.has_callable_artifact else []
     presented = [
-        (item, complexity_distribution.presentation(item, _rows_for(rows, item)))
+        (item, complexity_distribution.presentation(item, callables.for_result(item)))
         for item in results
     ]
     evaluable = [(item, entry) for item, entry in presented if entry["evaluable"]]
@@ -895,25 +909,7 @@ def _distribution_section(view, results: Sequence[Mapping[str, Any]]) -> list[st
     return parts
 
 
-def _rows_for(
-    rows: Sequence[Mapping[str, Any]], result: Mapping[str, Any]
-) -> list[Mapping[str, Any]]:
-    """The callable rows belonging to one repository result.
-
-    Matched on `subject_key`, which is what the ledger is ordered by. A cohort
-    run holds every repository's rows in one artifact, so filtering is what
-    keeps one repository's distribution from describing another's population.
-
-    The reader hands out `mappingproxy`, which `subject_key_of` reads directly.
-    Neighbouring call sites still copy with `dict(...)`; those copies are
-    vestigial workarounds from before that boundary accepted any Mapping, and
-    are not needed here.
-    """
-    key = subject_key_of(result)
-    return [row for row in rows if row.get("subject_key") == key]
-
-
-def _composition_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]:
+def _composition_section(results: Sequence[Mapping[str, Any]]) -> list[str]:
     """Source line composition: the five recorded counts and their shares.
 
     Nothing here classifies a line. The counts come from `metrics.aggregate`,
@@ -964,8 +960,8 @@ def _composition_section(view, results: Sequence[Mapping[str, Any]]) -> list[str
         '<table><thead><tr><th scope="col">Repository</th>'
         '<th scope="col">State</th>' + header + "</tr></thead><tbody>"
     ]
-    for item in results:
-        presented = source_composition.presentation(item)
+    summaries = [(item, source_composition.presentation(item)) for item in results]
+    for item, presented in summaries:
         cells = "".join(
             _cell(
                 entry["rendered"],
@@ -988,8 +984,7 @@ def _composition_section(view, results: Sequence[Mapping[str, Any]]) -> list[str
         + header + "</tr></thead><tbody>"
     ]
     any_language = False
-    for item in results:
-        presented = source_composition.presentation(item)
+    for item, presented in summaries:
         for language, entry in presented["by_language"].items():
             any_language = True
             cells = "".join(
@@ -1028,8 +1023,7 @@ def _composition_section(view, results: Sequence[Mapping[str, Any]]) -> list[str
         '<th scope="col">Identity</th><th scope="col">Holds</th>'
         "</tr></thead><tbody>"
     ]
-    for item in results:
-        presented = source_composition.presentation(item)
+    for item, presented in summaries:
         for check in presented["partition_checks"]:
             holds = (
                 source_composition.UNAVAILABLE
@@ -1049,7 +1043,9 @@ def _composition_section(view, results: Sequence[Mapping[str, Any]]) -> list[str
     return parts
 
 
-def _complexity_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]:
+def _complexity_section(
+    view, results: Sequence[Mapping[str, Any]], rankings: _Rankings | None,
+) -> list[str]:
     """Callable complexity: the approved aggregates plus descriptive rankings.
 
     No colouring, no "critical", no threshold, no composite score. A ranking is
@@ -1098,8 +1094,8 @@ def _complexity_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]
         '<table><thead><tr><th scope="col">Repository</th>'
         '<th scope="col">State</th>' + header + "</tr></thead><tbody>"
     ]
-    for item in results:
-        presented = complexity_view.presentation(item)
+    summaries = [(item, complexity_view.presentation(item)) for item in results]
+    for item, presented in summaries:
         cells = "".join(
             _cell(entry["rendered"], numeric=entry["rendered"].isdigit())
             for entry in presented["aggregate"]
@@ -1118,8 +1114,7 @@ def _complexity_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]
         '<th scope="col">Language</th>' + header + "</tr></thead><tbody>"
     ]
     any_language = False
-    for item in results:
-        presented = complexity_view.presentation(item)
+    for item, presented in summaries:
         for language, entries in presented["by_language"].items():
             any_language = True
             cells = "".join(
@@ -1135,7 +1130,7 @@ def _complexity_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]
         parts.append("<h3>Per-language complexity</h3>")
         parts.extend(language_rows)
 
-    parts.extend(_complexity_rankings(view))
+    parts.extend(_complexity_rankings(rankings))
 
     # Provenance per repository: contract version, measurement state and the
     # exact analyzed scope. A complexity figure without these is not
@@ -1182,19 +1177,18 @@ def _complexity_section(view, results: Sequence[Mapping[str, Any]]) -> list[str]
     return parts
 
 
-def _complexity_rankings(view) -> list[str]:
+def _complexity_rankings(rankings: _Rankings | None) -> list[str]:
     """Top-N callables by each published field, or an explicit absence."""
     from modules import complexity_view
 
-    if not getattr(view, "has_callable_artifact", False):
+    if rankings is None:
         return [
             "<h3>Highest-value callables</h3>",
             "<p>This run carries no callable artifact, so no ranking is "
             "available. That is an absence of evidence, not an empty result.</p>",
         ]
 
-    rows = [dict(row) for row in view.stream_callables()]
-    if not rows:
+    if not rankings:
         return [
             "<h3>Highest-value callables</h3>",
             "<p>The callable artifact is present and holds no rows.</p>",
@@ -1207,7 +1201,7 @@ def _complexity_rankings(view) -> list[str]:
         "it would mean treating an absent measurement as a number.</p>"
     )
     for field, label in complexity_view.RANKING_FIELDS:
-        ranked = complexity_view.rank_callables(rows, field, limit=RANKING_LIMIT)
+        ranked = rankings[field]
         parts.append(f"<h4>By {escape_html(label)}</h4>")
         if not ranked:
             parts.append("<p>No callable carries an evaluable value.</p>")

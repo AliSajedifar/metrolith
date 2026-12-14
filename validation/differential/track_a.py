@@ -21,7 +21,7 @@ offsetting errors, and a total that differs localizes nothing.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable
 
 from validation.differential import definitions, records
 from validation.differential.reference import (

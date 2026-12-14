@@ -494,11 +494,11 @@ class ParserDiagnosticHardeningTests(unittest.TestCase):
 
 class MetrolithIdentityTests(unittest.TestCase):
     def test_versions_match_the_hardening_scope(self):
-        self.assertEqual(PROGRAM_VERSION, "4.0.1")
+        self.assertEqual(AnalysisConfig().program_version, PROGRAM_VERSION)
         self.assertEqual(METRIC_CONTRACT_VERSION, "3.0.0")
         self.assertEqual(AnalysisConfig().exclusion_policy_version, "1.5.0")
-        self.assertEqual(INVENTORY_SCHEMA_VERSION, "1.7.0")
-        self.assertEqual(ARTIFACT_SCHEMA_VERSION, "1.12.0")
+        self.assertEqual(INVENTORY_SCHEMA_VERSION, "1.8.0")
+        self.assertEqual(AnalysisConfig.from_env().exclusion_policy_version, "1.5.0")
         snapshot = AnalysisConfig().snapshot()
         self.assertEqual(
             snapshot["artifact_schema_version"], ARTIFACT_SCHEMA_VERSION

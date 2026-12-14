@@ -233,17 +233,16 @@ class StaticSecurityGuardTests(unittest.TestCase):
         }.isdisjoint(strings))
 
 
-class GithubActionIntegrationTests(unittest.TestCase):
+class _ActionFixture(unittest.TestCase):
+    """Share the real workspace without inheriting and rerunning other scenarios."""
+
     @classmethod
     def setUpClass(cls):
         cls._temporary = tempfile.TemporaryDirectory(prefix="archlens_github_action_")
+        cls.addClassCleanup(cls._temporary.cleanup)
         cls.workspace = Path(cls._temporary.name) / "workspace with spaces Ω"
         cls.workspace.mkdir()
         cls.shared_run = RunBuilder.build(cls.workspace / "artifact source μ")
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._temporary.cleanup()
 
     def setUp(self):
         self.case = Path(tempfile.mkdtemp(prefix="case λ ", dir=self.workspace))
@@ -295,19 +294,56 @@ class GithubActionIntegrationTests(unittest.TestCase):
         }
         # Set ONLY when the caller supplies one. An absent optional input must
         # leave the environment exactly as it was before the input existed.
-        if hotspots is not None:
-            env["METROLITH_HOTSPOTS"] = str(hotspots)
-        if duplication is not None:
-            env["METROLITH_DUPLICATION"] = str(duplication)
         if secret_path is not None:
             env["METROLITH_POLICY"] = secret_path
         captured = io.StringIO()
         with patch.dict(os.environ, env, clear=False), redirect_stdout(captured):
             os.environ.pop("GITHUB_TOKEN", None)
+            for name, value in (("METROLITH_HOTSPOTS", hotspots), ("METROLITH_DUPLICATION", duplication)):
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = str(value)
             exit_code = action.main(["check"])
         values = _read_outputs(output)
         summary_text = summary.read_text(encoding="utf-8")
         return exit_code, values, captured.getvalue(), summary_text, sarif_path
+
+
+    def _recorded_argv(self, **kwargs) -> list[str]:
+        """Only inspect the process boundary. SARIF tests use the real CLI."""
+        with patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=2)) as invoke:
+            self._invoke(**kwargs)
+        invoke.assert_called_once()
+        return list(invoke.call_args.args[0])
+
+
+class GithubActionIntegrationTests(_ActionFixture):
+    def test_unset_optional_evidence_does_not_change_arguments(self):
+        absent = self._recorded_argv()
+        for kind in ("hotspots", "duplication"):
+            self.assertNotIn("--" + kind, absent)
+            for value in ("", "   "):
+                with self.subTest(kind=kind, value=value):
+                    self.assertEqual(self._recorded_argv(**{kind: value}), absent)
+
+    def test_unset_optional_evidence_produces_identical_sarif_bytes(self):
+        code, values, _, _, original = self._invoke()
+        self.assertEqual(code, 0)
+        self.assertEqual(values["sarif-created"], "true")
+        data = original.read_bytes()
+        self.assertTrue(data)
+        for kind in ("hotspots", "duplication"):
+            with self.subTest(kind=kind):
+                output = self.case / f"empty {kind} #2 ; $(echo injected) Ω.sarif"
+                self.assertFalse(output.exists())
+                code, values, _, _, result = self._invoke(sarif=output, **{kind: ""})
+                self.assertEqual(code, 0)
+                self.assertEqual(values["sarif-created"], "true")
+                self.assertEqual(result, output)
+                self.assertEqual(output.read_bytes(), data)
+        self.assertEqual(original.read_bytes(), data)
+        self.assertFalse((self.workspace / "injected").exists())
 
     def test_paths_with_spaces_unicode_and_special_characters_pass(self):
         code, values, stdout, summary, sarif = self._invoke()
@@ -452,7 +488,7 @@ class GithubActionIntegrationTests(unittest.TestCase):
         self.assertEqual(wrapper_path.read_bytes(), direct_path.read_bytes())
 
 
-class HotspotEvidenceInputTests(GithubActionIntegrationTests):
+class HotspotEvidenceInputTests(_ActionFixture):
     """The optional `hotspots` input: a pass-through, and nothing more.
 
     Inherits the integration harness so evidence goes through the same real
@@ -533,68 +569,18 @@ class HotspotEvidenceInputTests(GithubActionIntegrationTests):
             }],
         }
 
-    def _recorded_argv(self, **kwargs) -> list[str]:
-        """The exact command line the wrapper builds, without running it."""
-        seen: list[list[str]] = []
-        real = subprocess.run
-
-        def capture(command, *args, **keywords):
-            seen.append(list(command))
-            return real(command, *args, **keywords)
-
-        with patch.object(subprocess, "run", side_effect=capture):
-            self._invoke(**kwargs)
-        return seen[0]
-
-    # -- absent input ------------------------------------------------------
-
-    def test_an_absent_input_adds_no_argument(self):
-        argv = self._recorded_argv()
-        self.assertNotIn("--hotspots", argv)
-
-    def test_an_empty_input_is_indistinguishable_from_an_absent_one(self):
-        """GitHub passes an unset optional input as "". It must mean unset."""
-        absent = self._recorded_argv()
-        empty = self._recorded_argv(hotspots="")
-        blank = self._recorded_argv(hotspots="   ")
-        self.assertEqual(absent[1:], empty[1:])
-        self.assertEqual(absent[1:], blank[1:])
-
-    def test_absent_evidence_produces_identical_sarif_bytes(self):
-        first_path = self.case / "absent #1 ; $(echo injected) μ.sarif"
-        second_path = self.case / "empty #2 ; $(echo injected) Ω.sarif"
-        self.assertFalse(first_path.exists())
-        self.assertFalse(second_path.exists())
-        first_code, first_values, _out, _summary, first_sarif = self._invoke(sarif=first_path)
-        original = first_sarif.read_bytes()
-        second_code, second_values, _o, _s, second_sarif = self._invoke(hotspots="", sarif=second_path)
-        self.assertEqual((first_code, second_code), (0, 0))
-        self.assertEqual((first_values["sarif-created"], second_values["sarif-created"]), ("true", "true"))
-        self.assertNotEqual(first_sarif, second_sarif)
-        self.assertTrue(original)
-        self.assertEqual(first_sarif.read_bytes(), original)
-        self.assertEqual(second_sarif.read_bytes(), original)
-        self.assertFalse((self.workspace / "injected").exists())
-
-    # -- provided input ----------------------------------------------------
-
-    def test_a_supplied_document_is_passed_through_as_a_resolved_path(self):
+    def test_hotspot_path_resolution_and_argument_order(self):
         document = self._hotspot_document()
-        argv = self._recorded_argv(hotspots=document)
-        self.assertIn("--hotspots", argv)
-        self.assertEqual(argv[argv.index("--hotspots") + 1], str(document))
-        # Still one `check`, still the same output contract around it.
-        self.assertEqual(argv.count("check"), 1)
-        self.assertIn("--policy", argv)
-        self.assertIn("sarif", argv)
-
-    def test_a_relative_input_resolves_inside_the_workspace(self):
-        document = self._hotspot_document()
-        relative = document.relative_to(self.workspace).as_posix()
-        argv = self._recorded_argv(hotspots=relative)
-        self.assertEqual(
-            Path(argv[argv.index("--hotspots") + 1]).resolve(), document.resolve()
-        )
+        for value in (document, document.relative_to(self.workspace).as_posix()):
+            with self.subTest(value=value):
+                argv = self._recorded_argv(hotspots=value)
+                self.assertEqual(argv.count("check"), 1)
+                self.assertIn("--policy", argv)
+                self.assertIn("sarif", argv)
+                self.assertNotIn("--duplication", argv)
+                self.assertEqual(argv[argv.index("--gate-mode") + 1], "local_unprotected")
+                self.assertEqual(argv[argv.index("--hotspots") + 1], str(document.resolve()))
+                self.assertEqual(argv[argv.index("--hotspots") + 2], "--format")
 
     def test_admitted_evidence_reaches_the_gate_and_the_sarif(self):
         """The whole point: workflow -> check -> SARIF, with evidence admitted."""
@@ -804,7 +790,7 @@ class HotspotEvidenceInputTests(GithubActionIntegrationTests):
         )
 
 
-class DuplicationEvidenceInputTests(GithubActionIntegrationTests):
+class DuplicationEvidenceInputTests(_ActionFixture):
     """The optional `duplication` input: a pass-through, and nothing more.
 
     Same harness, same real workspace, same real run bundle and the same real
@@ -825,28 +811,16 @@ def {name}(seed):
     return eight
 """
 
-    def _duplication_document(self, *, revision: str | None = None) -> Path:
-        """A real analyzer document, bound to the shared run's own identity.
-
-        Produced by `analyze_duplication_snapshot` over a throwaway git
-        repository, then re-pointed at the run's commit and analysis scope hash
-        so admission can SUCCEED. Inventing a document would only ever exercise
-        the refusal path, and the pass-through would never be shown to work.
-
-        Only the two binding fields are touched; every count, group and
-        occurrence is the analyzer's own, and the document is re-validated
-        against its own contract before use.
-        """
-        from modules.duplication.output import (
-            analyze_duplication_snapshot,
-            validate_duplication_document,
-        )
+    @classmethod
+    def setUpClass(cls):
+        """Measure the common clone fixture once, then give each case private bytes."""
+        super().setUpClass()
+        from modules.duplication.output import analyze_duplication_snapshot, validate_duplication_document
         from modules.local_source import prepare_local_source
         from modules.subject import subject_key_of
         from validation.artifact_io.reader import open_run
 
-        view = open_run(self.shared_run)
-        repository = dict(next(iter(view.repositories)))
+        repository, = open_run(cls.shared_run).repositories
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "clones"
@@ -856,7 +830,7 @@ def {name}(seed):
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(
-                    self._CLONE_BODY.format(name=name), encoding="utf-8",
+                    cls._CLONE_BODY.format(name=name), encoding="utf-8",
                     newline="\n",
                 )
 
@@ -876,18 +850,23 @@ def {name}(seed):
                     snapshot, requested_kinds=("lexical", "structural")
                 ).document
 
-        document["source"]["resolved_revision"] = (
-            revision if revision is not None
-            else (repository.get("acquisition") or {}).get("analyzed_commit_sha")
-        )
-        document["source"]["analysis_scope_hash"] = repository.get(
-            "analysis_scope_hash"
-        )
+        document["source"]["resolved_revision"] = (repository.get("acquisition") or {}).get("analyzed_commit_sha")
+        document["source"]["analysis_scope_hash"] = repository.get("analysis_scope_hash")
         validate_duplication_document(document)
-        self.subject = subject_key_of(repository)
+        cls.subject = subject_key_of(repository)
+        cls._duplication_json = json.dumps(document)
 
+    def _duplication_document(self, *, revision: str | None = None) -> Path:
+        data = self._duplication_json
+        if revision is not None:
+            from modules.duplication.output import validate_duplication_document
+
+            document = json.loads(data)
+            document["source"]["resolved_revision"] = revision
+            validate_duplication_document(document)
+            data = json.dumps(document)
         path = self.case / "duplication ; $(echo injected) λ.json"
-        path.write_text(json.dumps(document), encoding="utf-8")
+        path.write_text(data, encoding="utf-8")
         return path
 
     @staticmethod
@@ -901,82 +880,16 @@ def {name}(seed):
             }],
         }
 
-    def _recorded_argv(self, **kwargs) -> list[str]:
-        """The exact command line the wrapper builds, without running it."""
-        seen: list[list[str]] = []
-        real = subprocess.run
-
-        def capture(command, *args, **keywords):
-            seen.append(list(command))
-            return real(command, *args, **keywords)
-
-        with patch.object(subprocess, "run", side_effect=capture):
-            self._invoke(**kwargs)
-        return seen[0]
-
-    # -- absent input ------------------------------------------------------
-
-    def test_an_absent_input_adds_no_argument(self):
-        argv = self._recorded_argv()
-        self.assertNotIn("--duplication", argv)
-
-    def test_an_empty_input_is_indistinguishable_from_an_absent_one(self):
-        absent = self._recorded_argv()
-        empty = self._recorded_argv(duplication="")
-        blank = self._recorded_argv(duplication="   ")
-        self.assertEqual(absent[1:], empty[1:])
-        self.assertEqual(absent[1:], blank[1:])
-
-    def test_absent_evidence_produces_identical_sarif_bytes(self):
-        first_path = self.case / "absent #1 ; $(echo injected) μ.sarif"
-        second_path = self.case / "empty #2 ; $(echo injected) Ω.sarif"
-        self.assertFalse(first_path.exists())
-        self.assertFalse(second_path.exists())
-        first_code, first_values, _out, _summary, first_sarif = self._invoke(sarif=first_path)
-        original = first_sarif.read_bytes()
-        second_code, second_values, _o, _s, second_sarif = self._invoke(duplication="", sarif=second_path)
-        self.assertEqual((first_code, second_code), (0, 0))
-        self.assertEqual((first_values["sarif-created"], second_values["sarif-created"]), ("true", "true"))
-        self.assertNotEqual(first_sarif, second_sarif)
-        self.assertTrue(original)
-        self.assertEqual(first_sarif.read_bytes(), original)
-        self.assertEqual(second_sarif.read_bytes(), original)
-        self.assertFalse((self.workspace / "injected").exists())
-
-    def test_the_hotspot_command_line_is_unchanged_by_this_input_existing(self):
-        """Adding a kind must not move an existing one.
-
-        A workflow that passes only `--hotspots` builds the same argument array
-        it built before `duplication` existed, which is what makes this input
-        additive rather than a change to the Action's behaviour.
-        """
-        document = HotspotEvidenceInputTests._hotspot_document(self)
-        argv = self._recorded_argv(hotspots=document)
-        self.assertNotIn("--duplication", argv)
-        self.assertIn("--gate-mode", argv)
-        self.assertEqual(argv[argv.index("--gate-mode") + 1], "local_unprotected")
-        self.assertIn("--hotspots", argv)
-        self.assertEqual(argv[argv.index("--hotspots") + 2], "--format")
-
-    # -- provided input ----------------------------------------------------
-
-    def test_a_supplied_document_is_passed_through_as_a_resolved_path(self):
+    def test_duplication_path_resolution_and_argument_order(self):
         document = self._duplication_document()
-        argv = self._recorded_argv(duplication=document)
-        self.assertIn("--duplication", argv)
-        self.assertEqual(argv[argv.index("--duplication") + 1], str(document))
-        self.assertEqual(argv.count("check"), 1)
-        self.assertIn("--policy", argv)
-        self.assertIn("sarif", argv)
-
-    def test_a_relative_input_resolves_inside_the_workspace(self):
-        document = self._duplication_document()
-        relative = document.relative_to(self.workspace).as_posix()
-        argv = self._recorded_argv(duplication=relative)
-        self.assertEqual(
-            Path(argv[argv.index("--duplication") + 1]).resolve(),
-            document.resolve(),
-        )
+        for value in (document, document.relative_to(self.workspace).as_posix()):
+            with self.subTest(value=value):
+                argv = self._recorded_argv(duplication=value)
+                self.assertEqual(argv.count("check"), 1)
+                self.assertIn("--policy", argv)
+                self.assertIn("sarif", argv)
+                self.assertNotIn("--hotspots", argv)
+                self.assertEqual(argv[argv.index("--duplication") + 1], str(document.resolve()))
 
     def test_both_evidence_kinds_travel_together_in_a_fixed_order(self):
         document = self._duplication_document()
@@ -1153,9 +1066,6 @@ def {name}(seed):
         self.assertEqual(values["upload-reason"], "eligible")
 
     def test_pull_request_target_is_still_refused_with_evidence(self):
-        # Built BEFORE the patch: this fixture shells out to git, and building
-        # it inside the block would trip the "cli was invoked" guard on the
-        # fixture's own subprocess rather than on the wrapper's.
         document = self._duplication_document()
         with patch.object(
             subprocess, "run", side_effect=AssertionError("cli was invoked")

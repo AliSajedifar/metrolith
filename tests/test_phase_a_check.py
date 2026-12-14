@@ -42,7 +42,6 @@ class CheckOutputTests(RunFixture):
 
     def test_policy_and_supplied_evidence_and_sidecar_protected_on_error_paths(self):
         root=self.scratch()
-        args=self.args(root)
         for key in ('policy','hotspots','duplication','evidence_receipt','baseline'):
             target=root/(key+'.json')
             target.write_text('{',encoding='utf-8')

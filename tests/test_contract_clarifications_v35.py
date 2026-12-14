@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import METRIC_CONTRACT_VERSION, AnalysisConfig
+from modules.config import PROGRAM_VERSION, METRIC_CONTRACT_VERSION, AnalysisConfig
 from modules.core_metrics import compute_repository_metrics
 from modules.inventory import RepositoryInventory
 
@@ -131,7 +131,7 @@ class F7InputPopulationTests(unittest.TestCase):
         )
         with (
             patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             summary = run_benchmark(
                 [path], config, "offline", command_line_arguments=["test"]

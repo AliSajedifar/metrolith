@@ -44,7 +44,7 @@ from unittest.mock import patch
 
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import ARTIFACT_SCHEMA_VERSION, AnalysisConfig
+from modules.config import PROGRAM_VERSION, ARTIFACT_SCHEMA_VERSION, AnalysisConfig
 from validation.artifact_io.compatibility import RunLifecycle
 from validation.artifact_io.reader import open_run
 from validation.scripts.semantic_projection import measurement_semantic_hash
@@ -161,7 +161,7 @@ class HermeticHarness(unittest.TestCase):
 
         with (
             patch("modules.benchmark_runner.acquire_repository", acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             summary = run_benchmark(
                 [source_csv], config, "offline", command_line_arguments=["integration"]

@@ -11,15 +11,16 @@ from __future__ import annotations
 
 import contextlib
 import io
-import os
 import re
 import subprocess
 import time
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from modules.config import AnalysisConfig, git_command_prefix
+from modules.local_source import local_git_environment
 from modules.repository_input import RepositorySpec
 
 
@@ -35,9 +36,12 @@ class RevisionUnavailable(RuntimeError):
 class RevisionAnalysisFailed(RuntimeError):
     """Canonical analysis could not produce a readable finalized side."""
 
-    def __init__(self, reason: str, detail: str | None = None):
+    def __init__(
+        self, reason: str, detail: str | None = None, *, run_directory: Path | None = None,
+    ):
         self.reason = reason
         self.detail = detail
+        self.run_directory = run_directory
         super().__init__(reason if detail is None else f"{reason}: {detail}")
 
 
@@ -75,15 +79,6 @@ class AnalyzedRevisionPair:
     timings: dict[str, float]
 
 
-def _git_environment() -> dict[str, str]:
-    environment = dict(os.environ)
-    environment.update({
-        "GIT_OPTIONAL_LOCKS": "0",
-        "LC_ALL": "C",
-    })
-    return environment
-
-
 def _run_git(
     source: Path,
     arguments: list[str],
@@ -100,7 +95,7 @@ def _run_git(
             capture_output=True,
             text=False,
             timeout=timeout,
-            env=_git_environment(),
+            env={**local_git_environment(), "LC_ALL": "C"},
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RevisionUnavailable("git_unavailable", type(exc).__name__) from exc
@@ -160,6 +155,7 @@ def resolve_revision_pair(
     head: str,
     *,
     timeout: int = 300,
+    inspect_worktree: bool = True,
 ) -> ResolvedRevisionPair:
     """Resolve two explicit commit-ish values without changing repository state."""
     repository = Path(source).expanduser().resolve(strict=False)
@@ -174,17 +170,16 @@ def resolve_revision_pair(
         repository, head, "head", shallow=shallow, timeout=timeout
     )
 
-    status = _run_git(
-        repository,
-        ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
-        timeout=timeout,
-        configured=False,
-    )
-    worktree_state = (
-        "unknown" if status.returncode != 0
-        else "dirty" if status.stdout
-        else "clean"
-    )
+    worktree_state = "unknown"
+    if inspect_worktree:
+        status = _run_git(
+            repository,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=normal"],
+            timeout=timeout,
+            configured=False,
+        )
+        if status.returncode == 0:
+            worktree_state = "dirty" if status.stdout else "clean"
 
     ancestry_probe = _run_git(
         repository,
@@ -222,11 +217,11 @@ def _repository_spec(
     )
 
 
-def _natural_subject_key(source: Path, revision: ResolvedRevision) -> str:
-    from modules.benchmark_runner import _identity
+def _natural_subject_key(source: Path, revision: ResolvedRevision, timeout: int) -> str:
+    from modules.normalized_input import spec_identity
 
-    return _identity(
-        _repository_spec(source, revision, subject_key=None)
+    return spec_identity(
+        _repository_spec(source, revision, subject_key=None), timeout=timeout,
     ).subject_key
 
 
@@ -263,8 +258,11 @@ def _analyze_one(
     revision: ResolvedRevision,
     config: AnalysisConfig,
     subject_key: str,
+    *,
+    invocation: list[str] | None = None,
 ) -> AnalyzedRevision:
     from modules.benchmark_runner import run_benchmark
+    from modules.preflight import PreflightRefused
     from modules.subject import subject_key_of
     from validation.artifact_io.reader import open_run
 
@@ -279,36 +277,42 @@ def _analyze_one(
                 config=config,
                 acquisition_mode="offline",
                 execution_mode="metrics",
-                command_line_arguments=[
+                command_line_arguments=invocation or [
                     "changed", source.name, f"--{revision.label}", revision.sha
                 ],
                 single_repository=True,
             )
     except Exception as exc:
+        if (invocation is not None and isinstance(exc, PreflightRefused)
+                and any(check.capability == "git" for check in exc.report.refusals)):
+            raise RevisionAnalysisFailed("git_version_unavailable") from exc
         raise RevisionAnalysisFailed(
             f"{revision.label}_analysis_failed", type(exc).__name__
         ) from exc
     if summary.get("status") == "failed":
-        raise RevisionAnalysisFailed(f"{revision.label}_analysis_failed")
+        raise RevisionAnalysisFailed(
+            f"{revision.label}_analysis_failed",
+            run_directory=Path(summary["run_directory"]) if summary.get("run_directory") else None,
+        )
 
     run_directory = Path(summary["run_directory"])
     try:
         view = open_run(run_directory)
     except Exception as exc:
         raise RevisionAnalysisFailed(
-            f"{revision.label}_artifact_unreadable", type(exc).__name__
+            f"{revision.label}_artifact_unreadable", type(exc).__name__, run_directory=run_directory,
         ) from exc
     if not view.compatibility.readable or view.structural_errors or not view.succeeded:
-        raise RevisionAnalysisFailed(f"{revision.label}_artifact_unreadable")
+        raise RevisionAnalysisFailed(f"{revision.label}_artifact_unreadable", run_directory=run_directory)
     repositories = list(view.repositories)
     if len(repositories) != 1:
-        raise RevisionAnalysisFailed(f"{revision.label}_analysis_result_missing")
+        raise RevisionAnalysisFailed(f"{revision.label}_analysis_result_missing", run_directory=run_directory)
     repository = repositories[0]
     analyzed_sha = str(
         (repository.get("acquisition") or {}).get("analyzed_commit_sha") or ""
     ).lower()
     if analyzed_sha != revision.sha:
-        raise RevisionAnalysisFailed(f"{revision.label}_revision_mismatch")
+        raise RevisionAnalysisFailed(f"{revision.label}_revision_mismatch", run_directory=run_directory)
     return AnalyzedRevision(
         revision=revision,
         run_directory=run_directory,
@@ -318,12 +322,123 @@ def _analyze_one(
     )
 
 
+def first_parent_revisions(
+    pair: ResolvedRevisionPair, *, max_steps: int, timeout: int = 300,
+) -> tuple[ResolvedRevision, ...]:
+    """Return the inclusive base..head chain, oldest first, or refuse the range.
+
+    Asking Git for just one extra commit distinguishes hitting the limit from
+    actually reaching the end. A merge's other parents are never substituted.
+    """
+    if type(max_steps) is not int or max_steps < 1:
+        raise ValueError("max_steps must be positive")
+    if pair.base.sha == pair.head.sha:
+        return (pair.base,)
+    if pair.ancestry == "not_ancestor" and not pair.shallow_repository:
+        raise RevisionUnavailable("base_not_on_first_parent_chain")
+    result = _run_git(
+        pair.source,
+        ["rev-list", "--first-parent", f"--max-count={max_steps + 2}", pair.head.sha],
+        timeout=timeout,
+    )
+    commits = result.stdout.decode("ascii", errors="replace").splitlines()
+    if (result.returncode or not commits or commits[0] != pair.head.sha
+            or len(commits) != len(set(commits))
+            or any(len(s) != len(pair.head.sha) or not re.fullmatch(r"[a-f0-9]+", s)
+                   for s in commits)):
+        raise RevisionUnavailable("history_unavailable")
+    if pair.base.sha not in commits[:max_steps + 1]:
+        if len(commits) > max_steps + 1:
+            raise RevisionUnavailable("history_limit_exceeded")
+        raise RevisionUnavailable(
+            "shallow_history_incomplete" if pair.shallow_repository
+            else "base_not_on_first_parent_chain"
+        )
+    interior = reversed(commits[1:commits.index(pair.base.sha)])
+    return (pair.base, *(ResolvedRevision("revision", sha, sha) for sha in interior), pair.head)
+
+
+def analyze_evolution_revisions(
+    pair: ResolvedRevisionPair,
+    revisions: Sequence[ResolvedRevision],
+    config: AnalysisConfig,
+) -> Iterator[AnalyzedRevision]:
+    """Use the same canonical pipeline as Changed, once per distinct snapshot."""
+    from modules import preflight
+    from modules.benchmark_runner import discover_required_capabilities
+
+    subject_key = _natural_subject_key(pair.source, pair.base, config.git_timeout_seconds)
+    probes = preflight.probe_parser_capabilities()
+    if preflight.barrier_can_refuse(probes):
+        requests = [
+            (rev.sha, _repository_spec(pair.source, rev, subject_key=subject_key))
+            for rev in revisions
+        ]
+        report = preflight.stage_b(
+            discover_required_capabilities(requests, config, "offline"), probes=probes
+        )
+        if report.refused:
+            raise RevisionAnalysisFailed("parser_capability_unavailable", report.summary())
+    for rev in revisions:
+        # A Run describes a single snapshot. Record its replayable equivalent,
+        # without inventing a per-revision flag on the history command.
+        side = _analyze_one(
+            pair.source, rev, config, subject_key,
+            invocation=["analyze", str(pair.source), "--revision", rev.sha],
+        )
+        if side.subject_key != subject_key:
+            raise RevisionAnalysisFailed("subject_identity_mismatch")
+        yield side
+
+
+def revision_metadata(
+    source: Path, revisions: Sequence[ResolvedRevision], *, timeout: int = 300,
+) -> dict[str, dict[str, Any]]:
+    """Read commit times, trees and visible first parents without commit text.
+
+    Request explicit object IDs in bounded batches to fit Windows argv limits.
+    Never sort on dates. Clock skew and commits in the same second are valid.
+    """
+    prefix = _run_git(source, ["rev-parse", "--show-prefix"], timeout=timeout)
+    if prefix.returncode or prefix.stdout.strip():
+        # A subdirectory would give revision snapshots and tree diffs different origins.
+        raise RevisionUnavailable("source_not_repository_root")
+    result = {}
+    for start in range(0, len(revisions), 100):
+        shas = [s.sha for s in revisions[start:start + 100]]
+        proc = _run_git(
+            source, [
+                "log", "--no-walk=unsorted", "--no-color", "--no-decorate",
+                "--no-notes", "--no-show-signature", "--format=tformat:%H%x09%T%x09%P%x09%ct",
+                *shas, "--",
+            ], timeout=timeout,
+        )
+        lines = proc.stdout.decode("ascii", errors="replace").splitlines()
+        if proc.returncode or len(lines) != len(shas):
+            raise RevisionUnavailable("commit_metadata_unavailable")
+        for expected, line in zip(shas, lines, strict=True):
+            fields = line.split("\t")
+            if len(fields) != 4 or fields[0] != expected:
+                raise RevisionUnavailable("commit_metadata_inconsistent")
+            sha, tree, parents, timestamp = fields
+            parent = parents.partition(" ")[0] or None
+            if any(len(value) != len(sha) or not re.fullmatch("[0-9a-f]+", value)
+                   for value in (tree, *parents.split())):
+                raise RevisionUnavailable("commit_metadata_inconsistent")
+            result[sha] = {
+                "tree_sha": tree,
+                "first_parent_sha": parent,
+                "committed_at_unix": int(timestamp) if timestamp.isdigit() else None,
+            }
+    return result
+
+
 def analyze_revision_pair(
     pair: ResolvedRevisionPair,
     config: AnalysisConfig,
 ) -> AnalyzedRevisionPair:
     """Analyze both immutable commits through the canonical full metric path."""
-    subject_key = _natural_subject_key(pair.source, pair.base)
+    subject_key = _natural_subject_key(pair.source, pair.base, config.git_timeout_seconds)
     barrier_started = time.perf_counter()
     _two_side_capability_barrier(pair, config, subject_key)
     barrier_seconds = time.perf_counter() - barrier_started
@@ -356,6 +471,9 @@ __all__ = [
     "ResolvedRevisionPair",
     "RevisionAnalysisFailed",
     "RevisionUnavailable",
+    "analyze_evolution_revisions",
     "analyze_revision_pair",
+    "first_parent_revisions",
     "resolve_revision_pair",
+    "revision_metadata",
 ]

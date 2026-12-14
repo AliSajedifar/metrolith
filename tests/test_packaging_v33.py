@@ -1,15 +1,17 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 import zipfile
-import jsonschema
 from pathlib import Path
 from unittest import mock
+
+from modules.config import PROGRAM_VERSION
 
 
 def _finish_with_diagnostics(command, completed, *, check):
@@ -71,6 +73,7 @@ def _copy_candidate_source(repository: Path, destination: Path) -> None:
         encoding="utf-8",
     )
     destination.mkdir()
+    created = {destination}
     for relative in (item for item in listing.stdout.split("\0") if item):
         source = repository / relative
         # The cached set includes tracked paths deleted by this candidate
@@ -79,8 +82,10 @@ def _copy_candidate_source(repository: Path, destination: Path) -> None:
         if not source.is_file():
             continue
         target = destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(source.read_bytes())
+        if target.parent not in created:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            created.add(target.parent)
+        shutil.copyfile(source, target)
 
 
 def _venv_python(environment_root: Path, platform_name: str | None = None) -> Path:
@@ -174,7 +179,7 @@ class InstalledWheelPolicyTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            sdists = list(sdist_directory.glob("metrolith-4.0.1.tar.gz"))
+            sdists = list(sdist_directory.glob(f"metrolith-{PROGRAM_VERSION}.tar.gz"))
             self.assertEqual(len(sdists), 1)
             with tarfile.open(sdists[0], "r:gz") as archive:
                 members = archive.getnames()
@@ -191,15 +196,14 @@ class InstalledWheelPolicyTests(unittest.TestCase):
                                  "docs/REPRODUCIBILITY.md", "examples/ratchet-rules.json"):
                     self.assertIn(required, relative)
                 self.assertFalse(any(name.startswith(("archive/", "research/")) for name in relative))
+                archive.extractall(extracted, filter="data")
                 for member in archive.getmembers():
                     if member.isfile():
-                        data = archive.extractfile(member).read()
                         source = candidate / member.name.partition("/")[2]
                         if source.is_file():
-                            self.assertEqual(data, source.read_bytes(), member.name)
-                archive.extractall(extracted, filter="data")
+                            self.assertEqual((extracted / member.name).read_bytes(), source.read_bytes(), member.name)
 
-            clean_source = extracted / "metrolith-4.0.1"
+            clean_source = extracted / f"metrolith-{PROGRAM_VERSION}"
             _run_with_diagnostics(
                 [
                     sys.executable,
@@ -216,60 +220,35 @@ class InstalledWheelPolicyTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            wheels = list(wheel_directory.glob("metrolith-4.0.1-py3-none-any.whl"))
+            wheels = list(wheel_directory.glob(f"metrolith-{PROGRAM_VERSION}-py3-none-any.whl"))
             self.assertEqual(len(wheels), 1)
             with zipfile.ZipFile(wheels[0]) as archive:
                 members = set(archive.namelist())
-                self.assertIn("metrolith-4.0.1.dist-info/licenses/LICENSE", members)
-                metadata_text = archive.read("metrolith-4.0.1.dist-info/METADATA").decode("utf-8")
+                self.assertIn(f"metrolith-{PROGRAM_VERSION}.dist-info/licenses/LICENSE", members)
+                metadata_text = archive.read(f"metrolith-{PROGRAM_VERSION}.dist-info/METADATA").decode("utf-8")
                 self.assertIn("License-Expression: Apache-2.0", metadata_text)
                 self.assertIn("License-File: LICENSE", metadata_text)
-                self.assertIn("examples/ratchet-rules.json", members)
-                self.assertIn("config/exclusions.v1.json", members)
-                self.assertIn("examples/quickstart_repositories.csv", members)
-                self.assertIn("metrolith-4.0.1.dist-info/entry_points.txt", members)
-                self.assertIn("archlens_json.py", members)
-                # `pyproject.toml` lists packages explicitly, so a new SUBPACKAGE
-                # is silently omitted from the wheel unless it is added there.
-                # `modules/callable_analysis` was omitted exactly this way, and
-                # nothing would have noticed until `core_metrics` imported it and
-                # every installed wheel failed. A plain module such as
-                # `modules/syntax_predicates.py` is covered by the parent entry;
-                # a subpackage is not.
-                self.assertIn("modules/syntax_predicates.py", members)
-                # SARIF is a plain module under the already-listed policy
-                # package. Assert the wheel member directly so an installed
-                # `check --format sarif` cannot fall back to the source tree.
-                self.assertIn("modules/policy/sarif.py", members)
-                # C5's presentation seam: a plain module, so the parent entry
-                # covers it -- asserted anyway, because "covered by the parent"
-                # is exactly what was assumed about `callable_analysis`.
-                self.assertIn("modules/complexity_view.py", members)
-                self.assertIn("modules/hotspots.py", members)
-                self.assertIn("modules/cli/hotspots_command.py", members)
-                self.assertIn("modules/cli/baseline_command.py", members)
-                self.assertIn("modules/presentation.py", members)
-                self.assertIn("modules/duplication/output.py", members)
-                self.assertIn("modules/cli/duplication_command.py", members)
-                self.assertIn("examples/local_project/app.py", members)
-                self.assertIn("examples/local_project/web.js", members)
-                for name in (
-                    "__init__.py", "model.py", "go.py", "java.py", "python.py",
-                ):
-                    self.assertIn(f"modules/callable_analysis/{name}", members)
-                # Derived-output schemas resolve through importlib.resources at
-                # runtime, so a new one that never reached the wheel would fail
-                # only on an installed copy.
-                for schema in (
-                    "explain_output-1.2.schema.json",
-                    "revision_diff-1.1.schema.json",
-                    "callable_row-1.9.schema.json",
-                    "environment-1.12.schema.json",
-                    "run_manifest-1.12.schema.json",
-                ):
-                    self.assertIn(
-                        f"validation/resources/schemas/{schema}", members
-                    )
+                # Assert the complete runtime tree so new subpackages, resource
+                # files and registered schemas cannot be left out silently.
+                expected_runtime = {
+                    path.relative_to(candidate).as_posix()
+                    for folder in ("modules", "examples", "validation/scripts", "validation/artifact_io",
+                                   "validation/resources/schemas")
+                    for path in (candidate / folder).rglob("*")
+                    if path.is_file() and path.suffix in {".py", ".js", ".css", ".json", ".csv"}
+                }
+                expected_runtime.update({
+                    "archlens_json.py", "pipeline.py", "config/exclusions.v1.json",
+                    "examples/quickstart_repositories.csv", "examples/ratchet-rules.json",
+                    "examples/lineage-cases.csv", "examples/lineage-texar.json",
+                    "examples/lineage-events.schema.json", "examples/local_project/app.py",
+                    "examples/local_project/web.js", f"metrolith-{PROGRAM_VERSION}.dist-info/entry_points.txt",
+                })
+                self.assertEqual(expected_runtime.difference(members), set())
+                for name in sorted(expected_runtime):
+                    source = candidate / name
+                    if source.is_file():
+                        self.assertEqual(archive.read(name), source.read_bytes(), name)
 
             fresh_venv = target
             _run_with_diagnostics(
@@ -314,6 +293,7 @@ resolved_import_paths = {
     Path(item).resolve() for item in __import__('sys').path if item
 }
 assert source_checkout not in resolved_import_paths
+assert Path(pipeline.__file__).resolve().is_relative_to(target)
 assert Path(config.__file__).resolve().is_relative_to(target)
 assert Path(examples.__file__).resolve().is_relative_to(target)
 assert Path(arch_config.__file__).resolve().is_relative_to(target)
@@ -336,9 +316,9 @@ print(json.dumps({
     'complexity_languages': sorted(callable_analysis.SUPPORTED_LANGUAGES),
 }, sort_keys=True))
 """
-            target_python = [str(fresh_python), "-P"]
+            installed_python = [str(fresh_python), "-P"]
             installed = _run_with_diagnostics(
-                [*target_python, "-c", probe, str(target), str(repository)],
+                [*installed_python, "-c", probe, str(target), str(repository)],
                 cwd=root,
                 env=environment,
                 check=True,
@@ -346,8 +326,8 @@ print(json.dumps({
                 text=True,
             )
             report = json.loads(installed.stdout)
-            self.assertEqual(report["distribution_version"], "4.0.1")
-            self.assertEqual(report["workspace_version"], "4.0.1")
+            self.assertEqual(report["distribution_version"], PROGRAM_VERSION)
+            self.assertEqual(report["workspace_version"], PROGRAM_VERSION)
             self.assertEqual(report["policy_version"], "1.5.0")
             self.assertEqual(report["policy_sha256"], expected_policy_sha)
             self.assertTrue(report["examples_present"])
@@ -368,23 +348,6 @@ print(json.dumps({
                 "distribution, not merely from the source tree",
             )
 
-            # Reuse the same isolated installation and normally resolved dependencies.
-            installed_python = [str(fresh_python), "-P"]
-            isolation_probe = _run_with_diagnostics(
-                [
-                    *installed_python, "-c",
-                    "import pipeline,sys; from pathlib import Path; "
-                    "print(Path(pipeline.__file__).resolve()); "
-                    "assert Path(sys.argv[1]).resolve() not in "
-                    "{Path(p).resolve() for p in sys.path if p}",
-                    str(repository),
-                ],
-                cwd=root, env=environment, check=True, capture_output=True, text=True,
-            )
-            self.assertTrue(
-                Path(isolation_probe.stdout.strip()).is_relative_to(fresh_venv)
-            )
-
             version = _run_installed_archlens_cli(
                 [*installed_python, "-m", "pipeline", "--version"],
                 cwd=root,
@@ -392,7 +355,7 @@ print(json.dumps({
                 check=True,
                 capture_output=True,
             )
-            self.assertEqual(version.stdout.strip(), "Metrolith 4.0.1")
+            self.assertEqual(version.stdout.strip(), f"Metrolith {PROGRAM_VERSION}")
 
             # Product Foundations installed journey. Every command runs from
             # the temporary non-Git directory, imports the fresh-venv wheel,
@@ -477,19 +440,11 @@ print(json.dumps({
                 b" UNPROTECTED", 1
             )[0]
             self.assertEqual(separator, b"\xe2\x80\x94")
-            self.assertIn(
-                expected,
-                raw_local_check.stdout.decode("utf-8", errors="strict"),
-            )
+            decoded = raw_local_check.stdout.decode("utf-8", errors="strict")
+            self.assertIn(expected, decoded)
+            self.assertNotIn("â€”", decoded)
             former = raw_local_check.stdout.decode("cp1252", errors="strict")
             self.assertIn("LOCAL â€” UNPROTECTED", former)
-
-            local_check = _run_installed_archlens_cli(
-                local_check_command,
-                cwd=root, env=environment, check=True, capture_output=True,
-            )
-            self.assertIn("LOCAL — UNPROTECTED", local_check.stdout)
-            self.assertNotIn("â€”", local_check.stdout)
 
             hotspots_text = _run_installed_archlens_cli(
                 [
@@ -618,6 +573,24 @@ print(json.dumps({
             )
             self.assertIn("--repository", hotspots_help.stdout)
 
+            # Each renderer must load its own packaged HTML, CSS and JavaScript.
+            for command, options in (
+                ("evolution", ["--base", "HEAD~1", "--head", "HEAD"]),
+                ("sensitivity", ["--base", "HEAD~1", "--head", "HEAD"]),
+                ("backtest", []),
+                ("lineage", ["--events", str(root / "mapping.json")]),
+            ):
+                with self.subTest(installed_command=command):
+                    refusal = _run_installed_archlens_cli(
+                        [*installed_python, "-m", "pipeline", command, str(root / "absent-source"),
+                         *options, "--format", "html"],
+                        cwd=root, env=environment, check=False, capture_output=True,
+                    )
+                    self.assertEqual(refusal.returncode, 3, refusal.stderr)
+                    self.assertIn(f'<meta name="generator" content="metrolith-{command} ', refusal.stdout)
+                    self.assertIn("source not git repository", refusal.stdout)
+                    self.assertIn("Content-Security-Policy", refusal.stdout)
+
             duplication_help = _run_installed_archlens_cli(
                 [*installed_python, "-m", "pipeline", "duplication", "--help"],
                 cwd=root,
@@ -676,7 +649,7 @@ print(json.dumps({
             self.assertEqual(
                 sarif_document["runs"][0]["tool"]["driver"]
                 ["semanticVersion"],
-                "4.0.1",
+                PROGRAM_VERSION,
             )
 
 

@@ -15,10 +15,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from validation.differential.reference.complexity_drivers import NODE, NODE_MODULES
+
 REPOSITORY = Path(__file__).resolve().parent.parent
-REFERENCE = Path(os.environ.get("ARCHLENS_DIFFVAL_REFS", ".metrolith-reference"))
-NODE = REFERENCE / "node-v22.20.0-win-x64/node.exe"
-NODE_MODULES = REFERENCE / "nodepkgs/node_modules"
 ADAPTER = REPOSITORY / "validation/differential/reference/node/reference_complexity.js"
 CORPUS = REPOSITORY / "validation/differential/corpus/complexity"
 
@@ -31,7 +30,7 @@ METRICS = (
 
 
 def available() -> bool:
-    return NODE.is_file() and NODE_MODULES.is_dir() and ADAPTER.is_file()
+    return NODE.is_file() and (NODE_MODULES / "typescript").is_dir()
 
 
 def run_adapter(source: str, suffix: str = ".js") -> list[dict]:

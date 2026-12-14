@@ -27,7 +27,7 @@ EXIT_ERROR = 1
 EXIT_USAGE = 2
 
 
-def add_parser(subparsers) -> None:
+def add_parser(subparsers):
     parser = subparsers.add_parser(
         "duplication",
         help="Find exact lexical and structural duplicate body groups",
@@ -104,16 +104,16 @@ def _requested_kinds(value: str) -> tuple[str, ...]:
     return (value,)
 
 
-def handle(args) -> int:
+def handle(args, *, config: AnalysisConfig | None = None) -> int:
     from modules.cli.export_output import admit, ExportOutputError
     try:
         admitted = admit(args.output, overwrite=args.overwrite, sources=[args.path], kind="duplication")
-        return _handle(args, admitted)
+        return _handle(args, admitted, config)
     except ExportOutputError as exc:
         return _usage_error(str(exc))
 
 
-def _handle(args, admitted) -> int:
+def _handle(args, admitted, config) -> int:
     source = Path(args.path).expanduser().resolve(strict=False)
     output = (
         Path(args.output).expanduser().resolve(strict=False)
@@ -127,18 +127,23 @@ def _handle(args, admitted) -> int:
     if not source.is_dir():
         print("[ERROR] source directory could not be prepared", file=sys.stderr)
         return EXIT_ERROR
-    if args.tracked_only and not is_git_repository(source):
-        return _usage_error("--tracked-only requires a Git worktree")
     if output is not None and output.exists() and not args.overwrite:
         return _usage_error("output already exists; pass --overwrite to replace it")
 
     snapshot_started = time.perf_counter()
     snapshot_root: Path | None = None
     try:
+        config = config or AnalysisConfig.from_env(
+            git_timeout_seconds=getattr(args, "git_timeout", None),
+            max_source_file_size_bytes=getattr(args, "max_source_file_size", None),
+        )
+        if args.tracked_only and not is_git_repository(source, timeout=config.git_timeout_seconds):
+            return _usage_error("--tracked-only requires a Git worktree")
         with prepare_local_source(
             source,
             revision=args.revision,
             tracked_only=bool(args.tracked_only),
+            config=config,
         ) as snapshot:
             snapshot_root = snapshot.path
             snapshot_seconds = time.perf_counter() - snapshot_started
@@ -146,7 +151,7 @@ def _handle(args, admitted) -> int:
                 snapshot,
                 requested_kinds=_requested_kinds(args.kind),
                 tracked_only=bool(args.tracked_only),
-                config=AnalysisConfig(),
+                config=config,
             )
             rendering_started = time.perf_counter()
             rendered = (

@@ -66,17 +66,15 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from validation.differential.cognitive_zero_suppression import SuppressionProbe
+from validation.differential.reference import environment as reference_environment
 
-REFERENCE_ROOT = Path(
-    os.environ.get("ARCHLENS_DIFFVAL_REFS", ".metrolith-reference")
-)
-
-PYREF = REFERENCE_ROOT / "pyref/Scripts/python.exe"
-NODE = REFERENCE_ROOT / "node-v22.20.0-win-x64/node.exe"
+REFERENCE_ROOT = reference_environment.DEFAULT_ROOT
+PYREF = REFERENCE_ROOT / reference_environment.PYTHON_PATH
+NODE = REFERENCE_ROOT / reference_environment.NODE_PATH
 NODE_MODULES_G0 = REFERENCE_ROOT / "nodepkgs-g0/node_modules"
-GO = REFERENCE_ROOT / "go/bin/go.exe"
-GOCOGNIT = REFERENCE_ROOT / "gobin/gocognit.exe"
-PMD = REFERENCE_ROOT / "pmd/pmd-bin-7.7.0/bin/pmd.bat"
+GO = REFERENCE_ROOT / reference_environment.GO_PATH
+GOCOGNIT = REFERENCE_ROOT / "gobin" / reference_environment.executable_name("gocognit")
+PMD = REFERENCE_ROOT / reference_environment.PMD_PATH
 
 RESOURCES = Path(__file__).resolve().parent / "cognitive"
 SONARJS_DRIVER = RESOURCES / "sonarjs_cognitive.js"
@@ -148,7 +146,7 @@ def refuse_silent_escalation(environment: dict[str, str]) -> dict[str, str]:
             f"run is refused rather than allowed to produce numbers under an "
             f"unrecorded toolchain. Set GOTOOLCHAIN to an exact version."
         )
-    if not str(requested).startswith("go1"):
+    if not re.fullmatch(r"go1\.[0-9]+\.[0-9]+", str(requested)):
         raise ToolchainRefused(
             f"GOTOOLCHAIN={requested!r} is not an exact toolchain version. "
             f"Expected a pinned value such as 'go{GO_GOCOGNIT_BUILD_TOOLCHAIN}'."
@@ -613,7 +611,7 @@ def run_python_reference(root: Path, files: Sequence[str], work: Path) -> Refere
     work.mkdir(parents=True, exist_ok=True)
     listing = write_listing(list(scope), work / "python_files.txt")
     completed = _run(
-        [PYREF, str(PYTHON_DRIVER), str(listing), str(Path(root).resolve())]
+        [PYREF, "-I", "-B", "-X", "utf8", str(PYTHON_DRIVER), str(listing), str(Path(root).resolve())]
     )
     if completed.returncode != 0:
         raise RuntimeError(
@@ -622,10 +620,16 @@ def run_python_reference(root: Path, files: Sequence[str], work: Path) -> Refere
         )
     payload = json.loads(completed.stdout)
 
+    from validation.differential.cognitive_definitions import COGNITIVE_REFERENCE_VERSIONS
+
+    version = payload["reference_version"]
+    expected = COGNITIVE_REFERENCE_VERSIONS["cognitive_complexity"]
+    if version != expected:
+        raise ToolchainRefused(f"cognitive_complexity {version} does not match the study pin {expected}")
     return ReferenceRun(
         language="Python",
         reference="cognitive_complexity",
-        reference_version="1.3.0",
+        reference_version=version,
         rows=[dict(row) for row in payload["rows"]],
         enumerated=[],
         unreadable_files=[dict(item) for item in payload["unreadable_files"]],
@@ -736,9 +740,28 @@ def availability() -> dict[str, Any]:
         name: {"path": str(path), "present": Path(path).exists()}
         for name, path in checks.items()
     }
+    # A pyref containing only the parser reference is commonly available.
+    # Check for the cognitive package in the actual isolated interpreter.
+    if found["pyref"]["present"]:
+        check = _run([
+            PYREF, "-I", "-B", "-c",
+            "from importlib.util import find_spec; print(int(find_spec('cognitive_complexity') is not None))",
+        ])
+        found["pyref"]["present"] = check.returncode == 0 and check.stdout.strip() == "1"
+    required = {
+        "Go": ("go", "gocognit"),
+        "Java": ("pmd",),
+        "JavaScript": ("node", "nodepkgs-g0"),
+        "TypeScript": ("node", "nodepkgs-g0"),
+        "Python": ("pyref",),
+    }
     return {
         "reference_root": str(REFERENCE_ROOT),
         "tools": found,
+        "languages": {
+            language: all(found[name]["present"] for name in names)
+            for language, names in required.items()
+        },
         "all_provisioned": all(item["present"] for item in found.values()),
         "go_toolchain_pins": dict(GO_TOOLCHAIN_PINS),
     }

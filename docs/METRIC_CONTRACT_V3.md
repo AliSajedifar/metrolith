@@ -3,8 +3,9 @@
 This document is normative for the four benchmark metrics. `architecture_type`
 never changes these definitions. The original context was Exclusion Policy
 1.5.0, Inventory Schema 1.6.0 and Artifact Schema 1.4.0. These metric definitions
-remain current in Metrolith 4.0.0 with Inventory 1.7.0 and Artifact 1.12.0;
-see [current versions](USAGE.md#command-and-component-reference). Later schema
+apply to both Metrolith 4.0.x (Inventory 1.7.0 and Artifact 1.12.0) and
+Metrolith 4.1.0 (Inventory 1.8.0 and Artifact 1.13.0). See the
+[current versions](USAGE.md#command-and-component-reference). Later schema
 changes do not redefine these metrics.
 
 ## Scope and Source Files

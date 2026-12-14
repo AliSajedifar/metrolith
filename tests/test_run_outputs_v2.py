@@ -1,10 +1,11 @@
 import csv
+import hashlib
 import json
 import os
 import tempfile
 import unittest
 
-from modules.config import ARTIFACT_SCHEMA_VERSION
+from modules.config import PROGRAM_VERSION, ARTIFACT_SCHEMA_VERSION, INVENTORY_SCHEMA_VERSION
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -71,9 +72,53 @@ class ImmutableRunOutputTests(unittest.TestCase):
     def _run(self, output="output", workers=1):
         with (
             patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             return run_benchmark([self.input], self._config(output, workers), "offline", command_line_arguments=["test"])
+
+    def test_an_empty_offline_cache_records_failure_without_claiming_corrupt_output(self):
+        from modules.cli.validate_command import schema_only_report
+        from pipeline import _run_failed
+        from validation.artifact_io.reader import open_run
+
+        with patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION):
+            summary = run_benchmark(
+                [self.input], self._config(), "offline", fail_fast=True,
+                commit_sha_override="C" * 7,
+            )
+        self.assertTrue(_run_failed(summary))
+        self.assertEqual(summary["failure_count"], 1)
+        self.assertEqual(summary["repository_count"], 1)
+        self.assertEqual(summary["planned_repository_count"], 2)
+        run = Path(summary["run_directory"])
+        view = open_run(run)
+        rows = view.normalized_input
+        self.assertEqual([row["requested_sha"] for row in rows], ["c" * 7] * 2)
+        self.assertEqual(rows[1]["execution_disposition"], "not_attempted")
+        self.assertEqual(view.manifest["input_file_hash"], hashlib.sha256(self.input.read_bytes()).hexdigest())
+        self.assertEqual(view.status["mandatory_output_failures"], [])
+        self.assertEqual(view.status["status"], "completed_with_errors")
+        self.assertEqual(view.status["complexity_measurement_state"], "unavailable")
+        self.assertEqual(view.status["cognitive_measurement_state"], "unavailable")
+        self.assertFalse(view.has_callable_artifact)
+        for result in view.repositories:
+            self.assertEqual(result["requested_commit_sha"], "c" * 7)
+            metrics = result["metrics"]
+            self.assertEqual(metrics["complexity"]["status"], "failed")
+            self.assertIsNone(metrics["complexity"]["aggregate"]["callable_count"])
+            self.assertEqual(metrics["complexity_unavailable_reason"], "acquisition_failure")
+            self.assertFalse(result["acquisition"]["network_contacted"])
+        report = validate_run(run)
+        self.assertTrue(report["passed"], report["failures"])
+        from validation.artifact_io.schema_store import schema_name_for, validate_document
+
+        with (run / "retry_failed_or_partial.csv").open("r", encoding="utf-8", newline="") as stream:
+            retry, = csv.DictReader(stream)
+        self.assertEqual(retry["commit_sha"], "c" * 7)
+        self.assertEqual(validate_document("retry_input_row", retry, "retry"), [])
+        self.assertTrue(validate_document(schema_name_for("retry_input_row", "1.12.0"), retry, "retry"))
+        schema = schema_only_report(run)
+        self.assertTrue(schema["passed"], schema["violations"])
 
     def test_required_artifacts_are_created_and_consistent(self):
         summary = self._run()
@@ -101,9 +146,9 @@ class ImmutableRunOutputTests(unittest.TestCase):
                 self.assertIn(field, row)
             self.assertEqual(row["metric_contract_version"], "3.0.0")
             self.assertEqual(row["exclusion_policy_version"], "1.5.0")
-            self.assertEqual(row["inventory_schema_version"], "1.7.0")
+            self.assertEqual(row["inventory_schema_version"], INVENTORY_SCHEMA_VERSION)
             self.assertEqual(row["artifact_schema_version"], ARTIFACT_SCHEMA_VERSION)
-            self.assertEqual(row["program_version"], "4.0.1")
+            self.assertEqual(row["program_version"], PROGRAM_VERSION)
         for result in analysis:
             self.assertEqual(result["execution_mode"], "metrics")
             self.assertIn("repository_start_timestamp", result)
@@ -112,9 +157,9 @@ class ImmutableRunOutputTests(unittest.TestCase):
             self.assertIn("timings", result)
             self.assertEqual(result["metric_contract_version"], "3.0.0")
             self.assertEqual(result["exclusion_policy_version"], "1.5.0")
-            self.assertEqual(result["inventory_schema_version"], "1.7.0")
+            self.assertEqual(result["inventory_schema_version"], INVENTORY_SCHEMA_VERSION)
             self.assertEqual(result["artifact_schema_version"], ARTIFACT_SCHEMA_VERSION)
-            self.assertEqual(result["program_version"], "4.0.1")
+            self.assertEqual(result["program_version"], PROGRAM_VERSION)
             self.assertEqual(
                 result["module_statuses"]["endpoint_analysis"],
                 "skipped_by_execution_mode",
@@ -139,9 +184,9 @@ class ImmutableRunOutputTests(unittest.TestCase):
             self.assertEqual(row["execution_mode"], "metrics")
             self.assertEqual(row["metric_contract_version"], "3.0.0")
             self.assertEqual(row["exclusion_policy_version"], "1.5.0")
-            self.assertEqual(row["inventory_schema_version"], "1.7.0")
+            self.assertEqual(row["inventory_schema_version"], INVENTORY_SCHEMA_VERSION)
             self.assertEqual(row["artifact_schema_version"], ARTIFACT_SCHEMA_VERSION)
-            self.assertEqual(row["program_version"], "4.0.1")
+            self.assertEqual(row["program_version"], PROGRAM_VERSION)
 
     def test_cleanup_failure_is_reported_without_erasing_core_metrics(self):
         @contextmanager

@@ -27,7 +27,7 @@ from unittest.mock import patch
 
 from modules import preflight, revision_diff
 from modules.cli import diff_command
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from modules.preflight import PreflightRefused, parser_capability
 
 PYTHON_SOURCE = "class App:\n    def run(self):\n        return 1\n"
@@ -100,7 +100,7 @@ class DiffFixture(unittest.TestCase):
         right_spec = revision_diff.parse_side(
             to_side, "to", source=source_text, tracked_only=tracked_only
         )
-        with patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"):
+        with patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION):
             left, right = diff_command.resolve_sides(
                 left_spec, right_spec, config,
                 subject_key=subject_key,
@@ -118,7 +118,7 @@ class DiffFixture(unittest.TestCase):
             url="", architecture_type="unknown", expected_language="Python",
             local_path=str(source), revision=revision, subject_key=subject_key,
         )
-        with patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"):
+        with patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION):
             summary = run_benchmark(
                 repository_specs=[spec], config=self.config(),
                 acquisition_mode="offline", command_line_arguments=["analyze"],
@@ -194,21 +194,12 @@ class IdenticalRevisionTests(DiffFixture):
         self.assertEqual(payload["measurement_status_changes"], [])
         self.assertFalse(payload["has_differences"])
 
-    def test_the_same_commit_has_an_identical_analysis_scope_hash(self):
-        repository = self.make_repository()
-        head = self.head(repository)
-        payload = self.diff(repository, head, head)
         self.assertEqual(
             payload["sides"]["from"]["analysis_scope_hash"],
             payload["sides"]["to"]["analysis_scope_hash"],
             "the same revision materializes to the same analyzed bytes",
         )
 
-    def test_the_semantic_oracle_agrees_that_nothing_changed(self):
-        """Semantic Projection 2.0 as a guard, not as the diff itself."""
-        repository = self.make_repository()
-        head = self.head(repository)
-        payload = self.diff(repository, head, head)
         projection = payload["semantic_projection"]
         self.assertTrue(projection["available"], projection["reason"])
         self.assertTrue(projection["equal"])
@@ -236,19 +227,11 @@ class SourceChangeTests(DiffFixture):
         self.assertGreater(self.delta_of(payload, "lines_of_code"), 0)
         self.assertEqual(self.delta_of(payload, "methods_functions"), 1)
 
-    def test_the_revision_and_the_scope_hash_both_move(self):
-        repository, first, second = self._two_commits()
-        payload = self.diff(repository, first, second)
         dimensions = {
             item["dimension"] for item in payload["source_identity_changes"]
         }
         self.assertIn("analyzed_commit_sha", dimensions)
         self.assertIn("analysis_scope_hash", dimensions)
-
-    def test_a_changed_scope_hash_never_makes_the_sides_incomparable(self):
-        """The core semantic rule: scope identity is not a comparability verdict."""
-        repository, first, second = self._two_commits()
-        payload = self.diff(repository, first, second)
 
         self.assertNotEqual(
             payload["sides"]["from"]["analysis_scope_hash"],
@@ -261,10 +244,6 @@ class SourceChangeTests(DiffFixture):
             if item["dimension"] == "analysis_scope_hash"
         )
         self.assertFalse(scope["blocking"])
-
-    def test_a_file_content_change_is_attributed_with_no_residual(self):
-        repository, first, second = self._two_commits()
-        payload = self.diff(repository, first, second)
 
         self.assertEqual(self.paths(payload, "content_changed"), ["app.py"])
         attribution = self.attribution_of(payload, "lines_of_code")
@@ -286,7 +265,26 @@ class FileLevelEvidenceTests(DiffFixture):
         )
         second = self.commit(repository, "add a file")
 
-        payload = self.diff(repository, first, second)
+        from modules import benchmark_runner
+        from validation.artifact_io.schema_store import schema_version, validate_document
+
+        with patch.object(benchmark_runner, "run_benchmark", wraps=benchmark_runner.run_benchmark) as run:
+            payload = self.diff(repository, first, second)
+        self.assertEqual(run.call_count, 2)
+        with self.subTest(contract="emitted JSON"):
+            self.assertEqual(schema_version("revision_diff_output"), revision_diff.REVISION_DIFF_FORMAT_VERSION)
+            self.assertEqual(validate_document("revision_diff_output", payload, "diff.json"), [])
+            self.assertEqual(json.loads(json.dumps(payload, allow_nan=False)), payload)
+        with self.subTest(contract="unknown field"):
+            self.assertTrue(validate_document(
+                "revision_diff_output", dict(payload, invented_field=True), "diff.json"
+            ))
+        with self.subTest(contract="text"):
+            rendered = diff_command.render_text(payload)
+            self.assertIn("Metrolith revision diff", rendered)
+            self.assertIn("Metric attribution", rendered)
+            self.assertNotIn("<", rendered)
+
         self.assertEqual(self.paths(payload, "added"), ["added.py"])
         self.assertEqual(self.paths(payload, "removed"), [])
         self.assertEqual(self.delta_of(payload, "source_files"), 1)
@@ -404,7 +402,7 @@ class WorktreeSideTests(DiffFixture):
 
         self.assertFalse(
             (repository / ".git" / "worktrees").exists(),
-            "revision materialization must use git archive, never git worktree add",
+            "reading a revision must leave the worktree registry untouched",
         )
         self.assertEqual(git(repository, "status", "--porcelain").strip(), "")
         self.assertEqual(self.head(repository), head)
@@ -470,12 +468,9 @@ class SubjectIdentityTests(DiffFixture):
         reasons = {item["dimension"] for item in payload["comparability"]["refusal_reasons"]}
         self.assertIn("subject_key", reasons)
 
-    def test_a_refusal_reports_no_metric_deltas_at_all(self):
-        """Refused is not 'compared and found different'."""
-        one = self.make_repository("one")
-        two = self.make_repository("two")
-        payload = self.diff(one, self.head(one), f"run:{self.analyze_once(two)}")
+        from validation.artifact_io.schema_store import validate_document
 
+        self.assertEqual(validate_document("revision_diff_output", payload, "refused.json"), [])
         self.assertEqual(payload["aggregate_metric_deltas"], [])
         self.assertEqual(payload["per_language_metric_deltas"], [])
         self.assertFalse(payload["file_evidence"]["evaluable"])
@@ -491,15 +486,6 @@ class SubjectIdentityTests(DiffFixture):
         self.assertTrue(payload["comparability"]["comparable"])
         self.assertEqual(payload["subject"]["subject_key_override"], "shared-subject")
 
-    def test_an_override_never_claims_the_sides_were_naturally_the_same(self):
-        """The override declares comparability; it must not fake the evidence."""
-        one = self.make_repository("one")
-        two = self.make_repository("two")
-        run = self.analyze_once(two, subject_key="shared-subject")
-
-        payload = self.diff(
-            one, self.head(one), f"run:{run}", subject_key="shared-subject"
-        )
         subject = payload["subject"]
         self.assertNotEqual(
             subject["natural_subject_key_from"], subject["natural_subject_key_to"]
@@ -508,43 +494,32 @@ class SubjectIdentityTests(DiffFixture):
 
 
 class ContractCompatibilityTests(DiffFixture):
-    def test_an_incompatible_metric_contract_refuses_the_comparison(self):
+    def test_incompatible_or_absent_contracts_refuse_comparison(self):
+        import shutil
+
         repository = self.make_repository()
-        head = self.head(repository)
-        run = self.analyze_once(repository, revision=head)
-
-        # Rewrite only the declared contract on one side. The measurement is
-        # untouched, so a comparison would look perfectly clean while comparing
-        # numbers defined by different rules.
-        manifest_path = run / "run_manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["metric_contract_version"] = "9.9.9"
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
-        )
-
-        payload = self.diff(repository, head, f"run:{run}")
-        self.assertFalse(payload["comparability"]["comparable"])
-        reasons = {item["dimension"] for item in payload["comparability"]["refusal_reasons"]}
-        self.assertIn("metric_contract_version", reasons)
-        self.assertEqual(payload["aggregate_metric_deltas"], [])
-
-    def test_an_incompatible_exclusion_policy_refuses_the_comparison(self):
-        repository = self.make_repository()
-        head = self.head(repository)
-        run = self.analyze_once(repository, revision=head)
-
-        manifest_path = run / "run_manifest.json"
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        manifest["exclusion_policy_version"] = "0.0.1"
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
-        )
-
-        payload = self.diff(repository, head, f"run:{run}")
-        self.assertFalse(payload["comparability"]["comparable"])
-        reasons = {item["dimension"] for item in payload["comparability"]["refusal_reasons"]}
-        self.assertIn("exclusion_policy_version", reasons)
+        first = self.analyze_once(repository, revision=self.head(repository))
+        second = shutil.copytree(first, self.root / "other-contract")
+        path = second / "run_manifest.json"
+        original = json.loads(path.read_bytes())
+        for name, value in (
+            ("metric_contract_version", "9.9.9"),
+            ("exclusion_policy_version", "0.0.1"),
+            ("exclusion_policy_sha256", "d" * 64),
+            ("metric_contract_version", None),
+        ):
+            with self.subTest(dimension=name, value=value):
+                changed = dict(original, **{name: value})
+                if value is None:
+                    changed.pop(name)
+                path.write_text(json.dumps(changed), encoding="utf-8")
+                # Missing on both sides must not imply identical semantics.
+                baseline = first if value else second
+                payload = self.diff(None, f"run:{baseline}", f"run:{second}")
+                self.assertFalse(payload["comparability"]["comparable"])
+                reasons = {item["dimension"] for item in payload["comparability"]["refusal_reasons"]}
+                self.assertIn(name, reasons)
+                self.assertEqual(payload["aggregate_metric_deltas"], [])
 
     def test_the_scope_and_revision_dimensions_are_reported_but_never_blocking(self):
         repository = self.make_repository()
@@ -570,41 +545,59 @@ class RunToRunDiffTests(DiffFixture):
         second_head = self.commit(repository, "extend")
         second = self.analyze_once(repository, revision=second_head)
 
-        payload = self.diff(None, f"run:{first}", f"run:{second}")
+        from validation.artifact_io.reader import ImmutableRunView
+        from validation.scripts.semantic_projection import measurement_semantic_hash
+
+        with (
+            patch.object(ImmutableRunView, "stream_contributions", autospec=True,
+                         side_effect=ImmutableRunView.stream_contributions) as contributions,
+            patch.object(ImmutableRunView, "stream_callables", autospec=True,
+                         side_effect=ImmutableRunView.stream_callables) as callables,
+        ):
+            payload = self.diff(None, f"run:{first}", f"run:{second}")
+        self.assertEqual((contributions.call_count, callables.call_count), (2, 2))
+        self.assertEqual(payload["semantic_projection"]["from"], measurement_semantic_hash(first))
+        self.assertEqual(payload["semantic_projection"]["to"], measurement_semantic_hash(second))
         self.assertTrue(payload["comparability"]["comparable"])
         self.assertFalse(payload["sides"]["from"]["freshly_analyzed"])
         self.assertFalse(payload["sides"]["to"]["freshly_analyzed"])
         self.assertEqual(payload["sides"]["from"]["run_directory"], str(first))
         self.assertEqual(self.delta_of(payload, "methods_functions"), 1)
 
-    def test_a_malformed_run_is_refused_with_a_typed_error(self):
+    def test_malformed_and_unsuccessful_runs_are_refused_without_export(self):
         from validation.artifact_io.errors import ArtifactStructureError
 
         repository = self.make_repository()
         run = self.analyze_once(repository, revision=self.head(repository))
-        (run / "run_manifest.json").write_text("{ not json", encoding="utf-8")
-
-        with self.assertRaises((ArtifactStructureError, revision_diff.DiffRefused)):
-            self.diff(None, f"run:{run}", f"run:{run}")
-
-    def test_a_malformed_run_exits_with_the_invalid_artifact_code(self):
-        repository = self.make_repository()
-        run = self.analyze_once(repository, revision=self.head(repository))
-        (run / "run_manifest.json").write_text("{ not json", encoding="utf-8")
-
+        output = self.root / "invalid-diff.json"
         args = ExitCodeTests._Args(
             source=None, from_side=f"run:{run}", to_side=f"run:{run}",
             subject_key=None, tracked_only=False, expected_language="python",
-            architecture_type="unknown", format="text", output=None,
+            architecture_type="unknown", format="json", output=output,
         )
-        code = diff_command.handle(args, self.config())
-        self.assertEqual(code, revision_diff.EXIT_INVALID_ARTIFACTS)
+        for name, data in (
+            ("run_manifest.json", b"{bad json"),
+            ("run_status.json", b'{"status":"failed"}'),
+            ("contributions.csv", b"unexpected\n"),
+            ("callables.csv", b"unexpected\n"),
+        ):
+            with self.subTest(artifact=name):
+                artifact = run / name
+                original = artifact.read_bytes()
+                artifact.write_bytes(data)
+                with self.assertRaises((ArtifactStructureError, revision_diff.DiffRefused)):
+                    self.diff(None, args.from_side, args.to_side)
+                code = diff_command.handle(args, self.config())
+                self.assertEqual(code, revision_diff.EXIT_INVALID_ARTIFACTS)
+                self.assertFalse(output.exists())
+                artifact.write_bytes(original)
 
-    def test_a_run_directory_that_does_not_exist_is_refused(self):
+    def test_a_missing_existing_side_is_refused_before_measuring_the_other(self):
         repository = self.make_repository()
-        head = self.head(repository)
-        with self.assertRaises(Exception):
-            self.diff(repository, head, "run:/no/such/run/directory")
+        with patch("modules.benchmark_runner.run_benchmark") as measure:
+            with self.assertRaises(revision_diff.DiffRefused):
+                self.diff(repository, self.head(repository), f"run:{self.root / 'absent'}")
+            measure.assert_not_called()
 
     def test_a_clean_worktree_run_diffs_against_a_later_dirty_snapshot(self):
         """clean worktree -> dirty snapshot, via a preserved run for the baseline."""
@@ -722,19 +715,6 @@ class StatusTransitionTests(DiffFixture):
             f"expected a measurement-status transition, saw {sorted(dimensions)}",
         )
 
-    def test_the_status_change_is_separate_from_the_metric_delta_list(self):
-        repository = self.make_repository()
-        (repository / "widget.js").write_text(
-            "export function widget() { return 1; }\n",
-            encoding="utf-8", newline="\n",
-        )
-        first = self.commit(repository, "add javascript")
-        (repository / "widget.js").write_text(
-            "export function widget( {\n", encoding="utf-8", newline="\n"
-        )
-        second = self.commit(repository, "break javascript")
-
-        payload = self.diff(repository, first, second)
         metric_dimensions = {
             item["dimension"] for item in payload["aggregate_metric_deltas"]
         }
@@ -1017,70 +997,6 @@ class TwoSideBarrierTests(DiffFixture):
         self.assertTrue(any(item.startswith("to") for item in requiring))
 
 
-class OutputContractTests(DiffFixture):
-    """Producer-to-schema contract, written with the schema, not after it."""
-
-    def _payload(self):
-        repository = self.make_repository()
-        first = self.head(repository)
-        (repository / "added.py").write_text(
-            HELPER_SOURCE, encoding="utf-8", newline="\n"
-        )
-        second = self.commit(repository, "add a file")
-        return self.diff(repository, first, second)
-
-    def test_emitted_json_validates_against_the_registered_schema(self):
-        from validation.artifact_io.schema_store import validate_document
-
-        payload = self._payload()
-        violations = validate_document("revision_diff_output", payload, "diff.json")
-        self.assertEqual([str(item) for item in violations], [])
-
-    def test_a_refused_diff_also_validates_against_the_schema(self):
-        from validation.artifact_io.schema_store import validate_document
-
-        one = self.make_repository("one")
-        two = self.make_repository("two")
-        payload = self.diff(one, self.head(one), f"run:{self.analyze_once(two)}")
-
-        violations = validate_document("revision_diff_output", payload, "diff.json")
-        self.assertEqual([str(item) for item in violations], [])
-
-    def test_the_emitted_version_matches_the_registered_schema_version(self):
-        from validation.artifact_io.schema_store import schema_version
-
-        self.assertEqual(
-            revision_diff.REVISION_DIFF_FORMAT_VERSION,
-            schema_version("revision_diff_output"),
-        )
-
-    def test_the_schema_still_forbids_undeclared_properties(self):
-        from validation.artifact_io.schema_store import load_schema
-
-        self.assertFalse(load_schema("revision_diff_output")["additionalProperties"])
-
-    def test_an_undeclared_property_is_rejected(self):
-        """Mutation proof: the contract test can actually fail."""
-        from validation.artifact_io.schema_store import validate_document
-
-        payload = self._payload()
-        payload["invented_field"] = True
-        violations = validate_document("revision_diff_output", payload, "diff.json")
-        self.assertTrue(violations)
-
-    def test_the_document_round_trips_as_json(self):
-        payload = self._payload()
-        text = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
-        self.assertEqual(json.loads(text), payload)
-
-    def test_the_text_rendering_is_produced_and_mentions_no_html(self):
-        payload = self._payload()
-        rendered = diff_command.render_text(payload)
-        self.assertIn("Metrolith revision diff", rendered)
-        self.assertIn("Metric attribution", rendered)
-        self.assertNotIn("<", rendered)
-
-
 class ExitCodeTests(DiffFixture):
     """`diff` distinguishes 'no difference', 'differences' and 'refused'."""
 
@@ -1101,7 +1017,7 @@ class ExitCodeTests(DiffFixture):
     def test_identical_sides_exit_zero(self):
         repository = self.make_repository()
         head = self.head(repository)
-        with patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"):
+        with patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION):
             code = diff_command.handle(
                 self._args(repository, head, head), self.config()
             )
@@ -1114,7 +1030,7 @@ class ExitCodeTests(DiffFixture):
             HELPER_SOURCE, encoding="utf-8", newline="\n"
         )
         second = self.commit(repository, "add")
-        with patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"):
+        with patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION):
             code = diff_command.handle(
                 self._args(repository, first, second), self.config()
             )
@@ -1132,7 +1048,7 @@ class ExitCodeTests(DiffFixture):
         one = self.make_repository("one")
         two = self.make_repository("two")
         run = self.analyze_once(two)
-        with patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"):
+        with patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION):
             code = diff_command.handle(
                 self._args(one, self.head(one), f"run:{run}"), self.config()
             )
@@ -1142,7 +1058,7 @@ class ExitCodeTests(DiffFixture):
         repository = self.make_repository()
         head = self.head(repository)
         destination = self.root / "reports" / "diff.json"
-        with patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"):
+        with patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION):
             diff_command.handle(
                 self._args(repository, head, head, output=destination, format="json"),
                 self.config(),
@@ -1156,21 +1072,20 @@ class ExitCodeTests(DiffFixture):
 class NoSecondMetricPathTests(unittest.TestCase):
     """`diff` orchestrates; it must never compute a metric itself."""
 
-    def test_the_diff_engine_imports_no_measurement_module(self):
-        source = (
-            Path(__file__).resolve().parent.parent / "modules" / "revision_diff.py"
-        ).read_text(encoding="utf-8")
-        for forbidden in ("core_metrics", "compute_repository_metrics", "tree_sitter"):
-            with self.subTest(symbol=forbidden):
-                self.assertNotIn(forbidden, source)
+    def test_diff_never_imports_a_second_measurement_path(self):
+        import ast
 
-    def test_the_command_reuses_the_canonical_runner(self):
-        source = (
-            Path(__file__).resolve().parent.parent / "modules" / "cli"
-            / "diff_command.py"
-        ).read_text(encoding="utf-8")
-        self.assertIn("run_benchmark", source)
-        self.assertNotIn("compute_repository_metrics", source)
+        forbidden = {"core_metrics", "compute_repository_metrics", "tree_sitter"}
+        for module in (revision_diff, diff_command):
+            tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    targets = [name.name for name in node.names]
+                    if isinstance(node, ast.ImportFrom) and node.module:
+                        targets.append(node.module)
+                    for name in targets:
+                        self.assertFalse(forbidden.intersection(name.split(".")),
+                                         f"{module.__name__} imports {name}")
 
 
 if __name__ == "__main__":  # pragma: no cover

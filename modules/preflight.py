@@ -72,9 +72,9 @@ import platform
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
@@ -117,7 +117,9 @@ class CapabilityCheck:
 
     @property
     def refuses(self) -> bool:
-        return self.blocking and self.state is CapabilityState.UNAVAILABLE
+        return self.blocking and self.state in (
+            CapabilityState.UNAVAILABLE, CapabilityState.NOT_EVALUATED
+        )
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -136,6 +138,29 @@ class PreflightReport:
 
     stage: PreflightStage
     checks: tuple[CapabilityCheck, ...] = ()
+
+    @property
+    def parser_probes(self) -> dict[str, CapabilityCheck]:
+        """Reuse the global probe for the cohort barrier and the manifest."""
+        return {check.capability: check for check in self.checks
+                if check.capability.endswith("_parser")}
+
+    @property
+    def parser_initialization(self) -> dict[str, str]:
+        probes = self.parser_probes
+        return {
+            language: "complete" if (probe := probes.get(parser_capability(language)))
+            and probe.state is CapabilityState.AVAILABLE else "failed"
+            for language in (*TREE_SITTER_LANGUAGES, "Python")
+        }
+
+    @property
+    def git_version(self) -> str | None:
+        """The version actually observed by this Run's global preflight."""
+        return next((
+            check.evidence for check in self.checks
+            if check.capability == "git" and check.state is CapabilityState.AVAILABLE
+        ), None)
 
     @property
     def refusals(self) -> tuple[CapabilityCheck, ...]:
@@ -358,24 +383,34 @@ def _referencing_check() -> CapabilityCheck:
 
 
 def _git_check(*, required: bool, required_by: tuple[str, ...]) -> CapabilityCheck:
-    try:
-        version = subprocess.run(
-            ["git", "--version"], check=True, capture_output=True, text=True, timeout=10
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError) as exc:
-        return CapabilityCheck(
-            capability="git",
-            state=CapabilityState.UNAVAILABLE,
-            blocking=required,
-            evidence=f"git is unavailable: {type(exc).__name__}: {exc}",
-            reason=CapabilityReason.GIT_UNAVAILABLE,
-            required_by=required_by if required else (),
-        )
+    # Each commit in a history has its own Run. Retry just this short probe
+    # once on a transient failure, before starting that Run's measurement.
+    failure = "git --version returned no version"
+    for timeout in (10, 30):
+        try:
+            version = subprocess.run(
+                ["git", "--version"], check=True, capture_output=True, text=True, timeout=timeout
+            ).stdout.strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            failure = f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, FileNotFoundError):
+                break
+            continue
+        if version:
+            return CapabilityCheck(
+                capability="git",
+                state=CapabilityState.AVAILABLE,
+                blocking=required,
+                evidence=version,
+                required_by=required_by if required else (),
+            )
+        failure = "git --version returned no version"
     return CapabilityCheck(
         capability="git",
-        state=CapabilityState.AVAILABLE if required else CapabilityState.AVAILABLE,
+        state=CapabilityState.UNAVAILABLE,
         blocking=required,
-        evidence=version,
+        evidence=f"git is unavailable: {failure}",
+        reason=CapabilityReason.GIT_UNAVAILABLE,
         required_by=required_by if required else (),
     )
 
@@ -541,19 +576,18 @@ def _policy_check() -> CapabilityCheck:
 
 # ----------------------------------------------------------------- stage A ---
 
-#: Acquisition modes that need Git. `offline` still resolves from the local
-#: object cache with Git, so every current mode does; the mapping is explicit
-#: rather than assumed so a future non-Git source mode does not inherit it.
+#: Remote acquisition, worktree inspection and exact revisions need Git.
+#: Plain directories can run with a non-blocking Git probe.
 GIT_REQUIRING_MODES = frozenset({"latest", "frozen", "offline"})
 
 
 def stage_a(
     config,
     *,
-    acquisition_mode: str = "latest",
+    acquisition_mode: str | None = "latest",
     expected_languages: Iterable[str] = (),
 ) -> PreflightReport:
-    """Global preflight. A refusal here means no acquisition began."""
+    """Check global capabilities. None requests diagnostics without a planned acquisition."""
     checks: list[CapabilityCheck] = [
         _runtime_check(),
         _schema_runtime_check(),
@@ -687,7 +721,9 @@ def barrier_can_refuse(probes: Mapping[str, CapabilityCheck] | None = None) -> b
     """
     available = probes if probes is not None else probe_parser_capabilities()
     return any(
-        check.state is not CapabilityState.AVAILABLE for check in available.values()
+        (probe := available.get(parser_capability(language))) is None
+        or probe.state is not CapabilityState.AVAILABLE
+        for language in (*TREE_SITTER_LANGUAGES, "Python")
     )
 
 

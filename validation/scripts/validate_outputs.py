@@ -8,13 +8,25 @@ import csv
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+if not __package__:  # Also support direct execution from a source checkout.
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from archlens_json import ARTIFACT_JSON_LIMITS, load_file
+from validation.artifact_io.compatibility import check_inventory_pairing
+from validation.artifact_io.errors import ArtifactStructureError
+from validation.artifact_io.input_ledger import input_disagreement
+from validation.artifact_io.names import artifact_slug as inventory_slug
+from validation.artifact_io.reader import CORE_FIELDS, ImmutableRunView, open_run
+
 
 LANGUAGES = ("java", "javascript", "typescript", "python", "go")
-CORE_FIELDS = ("lines_of_code", "source_files", "classes_structs", "methods_functions")
 STATUS_RANK = {
     "not_applicable": 0,
     "complete": 1,
@@ -100,12 +112,21 @@ def independently_derive_repository_diagnostics(
 
 
 def read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return load_file(path, limits=ARTIFACT_JSON_LIMITS, expect=list if path.name == "analysis.json" else dict)
 
 
 def read_csv(path: Path) -> list[dict[str, str]]:
     with path.open("r", encoding="utf-8", newline="") as handle:
-        return list(csv.DictReader(handle))
+        reader = csv.DictReader(handle, strict=True)
+        names = reader.fieldnames or []
+        if not names or len(set(names)) != len(names) or "" in names:
+            raise ValueError(f"{path.name}: malformed or duplicate column names")
+        rows = []
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f"{path.name}:{reader.line_num}: unexpected number of cells")
+            rows.append(row)
+        return rows
 
 
 def csv_fieldnames(path: Path) -> list[str]:
@@ -129,7 +150,7 @@ _REMOTE_LOCATOR = re.compile(
 )
 
 
-def _subject_key(result: dict[str, Any]) -> str:
+def _subject_key(result: Mapping[str, Any]) -> str:
     """Logical subject identity, derived independently of the producer.
 
     This validator must never import the production modules, so the canonical
@@ -152,20 +173,6 @@ def _subject_key(result: dict[str, Any]) -> str:
             f"{match.group('owner').lower()}/{match.group('name').lower()}"
         )
     return f"legacy:{hashlib.sha256(locator.encode('utf-8')).hexdigest()[:16]}"
-
-
-def inventory_slug(result: dict[str, Any]) -> str:
-    # Must be byte-for-byte the writer's portable filename construction. Local
-    # display names may contain spaces or punctuation; using the raw display
-    # value here made an otherwise valid packaged-example run impossible to
-    # validate after finalization.
-    def safe(value: Any) -> str:
-        return "".join(
-            character if character.isalnum() or character in "._-" else "_"
-            for character in str(value)
-        )
-
-    return f"{safe(result['repository_owner'])}__{safe(result['repository_name'])}"
 
 
 def normalized_repository(result: dict[str, Any], inventory: dict[str, Any] | None) -> dict[str, Any]:
@@ -498,20 +505,292 @@ def validate_qualification(
     return failures
 
 
+def _repository_durations(
+    view: ImmutableRunView,
+    analysis: list[dict[str, Any]],
+    failures: list[str],
+) -> list[dict[str, Any]]:
+    """Attribute start and end events in one pass, including locator-free sources."""
+    locators = {_subject_key(row): str(row.get("repository_url") or "") for row in analysis}
+    by_locator: dict[str, str | None] = {}
+    for subject, locator in locators.items():
+        by_locator[locator] = subject if locator not in by_locator else None
+
+    starts: dict[str, str] = {}
+    ends: dict[str, str] = {}
+    for line, event in view.reader.stream_log():
+        module = event.get("module")
+        message = str(event.get("message", ""))
+        start = module == "acquisition" and message == "Repository acquisition started"
+        end = (
+            (module == "analysis" and message.startswith("Repository analysis"))
+            or (module == "acquisition" and message.startswith("failed ("))
+        )
+        if not (start or end):
+            continue
+        locator = str(event.get("repository_url") or "")
+        # Historical logs carry only a locator. It can identify a local
+        # subject if and only if there is exactly one such subject.
+        key = event.get("subject_key") or by_locator.get(locator)
+        if not isinstance(key, str) or locators.get(key) != locator:
+            failures.append(f"logs/run.jsonl:{line}: ambiguous or inconsistent repository identity")
+            continue
+        stamp = event.get("timestamp")
+        if not isinstance(stamp, str):
+            failures.append(f"logs/run.jsonl:{line}: missing repository timestamp")
+        elif start:
+            starts.setdefault(key, stamp)
+        else:
+            ends[key] = stamp
+
+    durations = []
+    for subject, locator in locators.items():
+        if subject not in starts or subject not in ends:
+            failures.append(f"{subject}: structured log cannot establish repository duration")
+            continue
+        try:
+            elapsed = (parse_time(ends[subject]) - parse_time(starts[subject])).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            failures.append(f"{subject}: invalid repository timestamps in structured log")
+            continue
+        if elapsed < 0:
+            failures.append(f"{subject}: repository end precedes start in structured log")
+        durations.append({
+            "subject_key": subject, "repository_url": locator or None,
+            "start_timestamp": starts[subject], "end_timestamp": ends[subject],
+            "duration_seconds": round(elapsed, 6),
+        })
+    return durations
+
+
+def _index_table(
+    path: Path, subjects: set[str], failures: list[str], *, languages: bool = False,
+) -> dict[Any, dict[str, str]]:
+    indexed = {}
+    for row in read_csv(path):
+        subject = _subject_key(row)
+        key = (subject, row["language"]) if languages else subject
+        if subject not in subjects or (languages and row["language"] not in LANGUAGES):
+            failures.append(f"{path.name}: unexpected row for {key!r}")
+        elif key in indexed:
+            failures.append(f"{path.name}: duplicate row for {key!r}")
+        else:
+            indexed[key] = row
+    return indexed
+
+
+def _reconcile_rows(view: ImmutableRunView, *, callables: bool) -> str | None:
+    """Compare persisted rows to analysis.json, including identity and typed nulls.
+
+    Index references to the original records and release each on a match.
+    Keys are unique within a subject. Aggregate totals alone cannot detect
+    swapped subjects, repeated rows or a measurement changed to another value.
+    """
+    stem, collection, identity = (
+        ("callables", "callable_records", "callable_row_id") if callables
+        else ("contributions", "file_contributions", "relative_path")
+    )
+    pending = {}
+    provenance = {}
+    for repository in view.repositories:
+        subject = _subject_key(repository)
+        acquired = repository.get("acquisition") or {}
+        sha = acquired.get("analyzed_commit_sha")
+        provenance[subject] = {
+            "subject_key": subject,
+            "repository_url": repository.get("repository_url"),
+            "requested_sha": repository.get("requested_commit_sha") or acquired.get("requested_commit_sha"),
+            "resolved_sha": acquired.get("resolved_commit_sha") or sha,
+            "analyzed_sha": sha,
+        }
+        records = repository["metrics"].get(collection, [])
+        if not isinstance(records, list):
+            return f"{subject}: analysis.json {collection} must be an array"
+        index = {}
+        for record in records:
+            key = record.get(identity) if isinstance(record, dict) else None
+            if not isinstance(key, str) or not key or key in index:
+                return f"{subject}: analysis.json {collection} has missing or duplicate {identity} {key!r}"
+            index[key] = record
+        pending[subject] = index
+
+    rows = view.stream_callables() if callables else view.stream_contributions()
+    for row in rows:
+        subject = _subject_key(row)
+        key = row.get(identity)
+        recorded = pending.get(subject, {}).pop(key, None)
+        if recorded is None:
+            return f"{subject}: {stem} contains an unexpected or duplicate {identity} {key!r}"
+        for field, value in row.items():
+            expected = provenance[subject].get(field, recorded.get(field))
+            # A nullable CSV string uses the empty cell for absence.
+            if expected == "" and value is None:
+                continue
+            if value != expected or type(value) is not type(expected):
+                return f"{subject}: {stem} {key!r} field {field} differs from analysis.json"
+    for subject, remaining in pending.items():
+        if remaining:
+            return f"{subject}: {stem} is missing {len(remaining)} row(s) from analysis.json"
+    return None
+
+
+def _inventory_disagreement(metrics: Mapping[str, Any], inventory: Mapping[str, Any]) -> str | None:
+    """Reconcile the records already matched to the CSVs with one inventory.
+
+    An identical error copied into a CSV and both JSON projections must still
+    fail if it disagrees with the source population or measured totals. Only
+    recorded values contribute to sums. A failed dimension stays unavailable.
+    """
+    included = {}
+    for record in inventory["files"]:
+        if record["included_in_metrics"]:
+            path = record["relative_path"]
+            if path in included:
+                return f"inventory repeats included path {path!r}"
+            included[path] = record
+
+    counts: dict[str, int] = {}
+    for callable_row in metrics.get("callable_records") or ():
+        path = callable_row["relative_path"]
+        record = included.get(path)
+        if (
+            record is None or record.get("content_hash") != callable_row.get("content_sha256")
+            or record.get("detected_language") != callable_row.get("detected_language")
+        ):
+            return f"callable in {path!r} does not match the inventory"
+        counts[path] = counts.get(path, 0) + 1
+
+    sums = {language: dict.fromkeys(CORE_FIELDS, 0) for language in LANGUAGES}
+    for row in metrics.get("file_contributions") or ():
+        path = row["relative_path"]
+        record = included.pop(path, None)
+        if record is None:
+            return f"contribution for {path!r} has no unique included inventory record"
+        if record.get("content_hash") != row.get("content_sha256"):
+            return f"{path!r}: inventory content_hash differs from the contribution"
+        for field in ("size_bytes", "detected_language", "read_status", "parse_status"):
+            if record.get(field) != row.get(field):
+                return f"{path!r}: inventory {field} differs from the contribution"
+        count = row.get("callable_count")
+        if (count is not None or path in counts) and count != counts.get(path, 0):
+            return f"{path!r}: contribution callable_count differs from the callable ledger"
+        language = (row.get("detected_language") or "").lower()
+        if language not in sums:
+            if row.get("contribution_state") == "no_contribution_unsupported_language":
+                continue
+            return f"{path!r}: contribution has an unknown language"
+        if row.get("contribution_state") != "contributed" or row.get("source_files_contribution") != 1:
+            return f"{path!r}: expected a single source file contribution"
+        for field in CORE_FIELDS:
+            value = row.get("source_files_contribution" if field == "source_files" else field)
+            if value is not None:
+                if type(value) is not int or value < 0:
+                    return f"{path!r}: invalid {field} contribution"
+                sums[language][field] += value
+    if included:
+        return f"inventory has {len(included)} included file(s) with no contribution"
+    for field in CORE_FIELDS:
+        for language, totals in sums.items():
+            observed = metrics["by_language"][language][field]
+            if observed is not None and observed != totals[field]:
+                return f"{language} {field} differs from the sum of file contributions"
+        aggregate = metrics["aggregate"][field]
+        if aggregate is not None and aggregate != sum(values[field] for values in sums.values()):
+            return f"aggregate {field} differs from the sum of file contributions"
+    return None
+
+
+def _validate_ledgers(view: ImmutableRunView, failures: list[str]) -> None:
+    version = view.declared_artifact_schema
+    if view.has_contribution_ledger:
+        if issue := _reconcile_rows(view, callables=False):
+            failures.append(issue)
+    elif schema_at_least(version, (1, 5)):
+        failures.append("missing file contribution ledger")
+
+    if not schema_at_least(version, (1, 9)):
+        return
+    cognitive = schema_at_least(version, (1, 10))
+    measured = False
+    for repository in view.repositories:
+        subject = _subject_key(repository)
+        metrics = repository["metrics"]
+        block = metrics.get("complexity") or {}
+        state = block.get("status")
+        if state not in {"complete", "partial", "failed", "not_applicable"}:
+            failures.append(f"{subject}: missing or invalid complexity status")
+            continue
+        if cognitive and block.get("cognitive_measurement_state") != (
+            "measured" if state == "complete" else state
+        ):
+            failures.append(f"{subject}: inconsistent cognitive measurement state")
+        evaluable = state in {"complete", "partial"}
+        measured |= evaluable
+        records = metrics.get("callable_records") or []
+        count = (block.get("aggregate") or {}).get("callable_count")
+        if evaluable and (type(count) is not int or count != len(records)):
+            failures.append(f"{subject}: declared callable_count differs from the measured population")
+        if not evaluable and (count is not None or records):
+            failures.append(f"{subject}: unavailable complexity has a measured population")
+        if cognitive:
+            for record in records:
+                value = record.get("cognitive_complexity")
+                status = record.get("structural_complexity_status")
+                if (
+                    (status == "complete" and value is None)
+                    or (status == "failed" and value is not None)
+                    or (value is not None and (type(value) is not int or value < 0))
+                ):
+                    failures.append(f"{subject}: inconsistent cognitive value for {record.get('callable_row_id')}")
+                    break
+    fields = ["complexity_measurement_state"]
+    if cognitive:
+        fields.append("cognitive_measurement_state")
+    for field in fields:
+        if view.status.get(field) != ("measured" if measured else "unavailable"):
+            failures.append(f"run_status.json {field} disagrees with analysis.json")
+    if view.has_callable_artifact != measured:
+        failures.append("callable ledger presence disagrees with the measured population")
+    elif measured and (issue := _reconcile_rows(view, callables=True)):
+        failures.append(issue)
+
+
 def validate_run(run_dir: Path) -> dict[str, Any]:
-    failures: list[str] = []
-    analysis = read_json(run_dir / "analysis.json")
-    manifest = read_json(run_dir / "run_manifest.json")
-    run_status = read_json(run_dir / "run_status.json")
-    # Keyed on the logical subject, never on the locator. Artifact 1.7 makes
-    # `repository_url` nullable, so a local subject has no URL to key on and
-    # every one of these tables would collapse onto a single empty-string key.
-    catalog = {_subject_key(row): row for row in read_csv(run_dir / "catalog.csv")}
-    sheet = {_subject_key(row): row for row in read_csv(run_dir / "sheet_metrics.csv")}
-    language_rows = {
-        (_subject_key(row), row["language"]): row
-        for row in read_csv(run_dir / "language_metrics.csv")
+    """Report malformed or missing evidence in the same format as a failed check."""
+    view = None
+    try:
+        view = open_run(run_dir)
+        if view.structural_errors:
+            failures = [str(error) for error in view.structural_errors]
+        else:
+            return _validate_run(view)
+    except (ArtifactStructureError, OSError, ValueError, csv.Error, KeyError, TypeError, AttributeError) as exc:
+        failures = [f"Invalid run evidence ({type(exc).__name__}): {exc}"]
+    return {
+        "run_directory": str(run_dir.resolve()),
+        "run_id": view.run_id if view else None,
+        "run_status": view.status.get("status") if view else None,
+        "passed": False, "failure_count": len(failures), "failures": failures,
+        "repository_durations": [], "semantic_sha256": None,
     }
+
+
+def _validate_run(view: ImmutableRunView) -> dict[str, Any]:
+    failures: list[str] = []
+    if not view.compatibility.readable:
+        failures.append(view.compatibility.reason)
+    if issue := check_inventory_pairing(view.compatibility, view.manifest.get("inventory_schema_version")):
+        failures.append(issue)
+    if issue := input_disagreement(view):
+        failures.append(issue)
+    run_dir = view.run_directory
+    analysis = [dict(result) for result in view.repositories]
+    manifest = dict(view.manifest)
+    run_status = dict(view.status)
+    subjects = {_subject_key(result) for result in analysis}
+    catalog = _index_table(run_dir / "catalog.csv", subjects, failures)
+    sheet = _index_table(run_dir / "sheet_metrics.csv", subjects, failures)
+    language_rows = _index_table(run_dir / "language_metrics.csv", subjects, failures, languages=True)
     error_rows = read_csv(run_dir / "errors.csv")
     recovery_rows = read_csv(run_dir / "recoveries.csv")
     diagnostic_schema = schema_at_least(
@@ -576,7 +855,7 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
     environment_path = run_dir / "environment.json"
     if not environment_path.is_file():
         failures.append("environment.json is missing")
-    elif read_json(environment_path) != manifest.get("benchmark_environment"):
+    elif view.environment != manifest.get("benchmark_environment"):
         failures.append("environment.json differs from manifest benchmark_environment")
     summary_path = run_dir / "summary.md"
     if not summary_path.is_file():
@@ -593,9 +872,13 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
     if len(set(keys)) != len(keys):
         failures.append("analysis.json contains duplicate subjects")
 
-    durations: list[dict[str, Any]] = []
-    events = [json.loads(line) for line in (run_dir / "logs" / "run.jsonl").read_text(encoding="utf-8").splitlines() if line]
-    for result in analysis:
+    durations = _repository_durations(view, analysis, failures)
+    _validate_ledgers(view, failures)
+
+    # Hash the canonical payload incrementally while the inventory is in
+    # memory. This is the exact JSON encoding used by semantic_payload().
+    digest = hashlib.sha256(b'{"repositories":[')
+    for position, result in enumerate(sorted(analysis, key=lambda row: _subject_key(row).casefold())):
         # `key` joins; `url` only labels a failure message. Under Artifact 1.7 a
         # local subject has no locator, so the label falls back to the identity
         # rather than rendering "None" into every diagnostic.
@@ -627,7 +910,8 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
         # assumed the remote-revision mode was the only one.
         sha = acquisition.get("analyzed_commit_sha")
         verification = acquisition.get("commit_verification_status")
-        if sha and (len(sha) != 40 or any(c not in "0123456789abcdef" for c in sha)):
+        # Git reports the full object ID in the repository's own hash format.
+        if sha and (len(sha) not in (40, 64) or any(c not in "0123456789abcdef" for c in sha)):
             failures.append(f"{url}: analyzed SHA is not full lowercase hexadecimal")
         if verification == "verified" and not sha:
             failures.append(f"{url}: commit is recorded as verified but no SHA is present")
@@ -642,10 +926,23 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
 
         inventory_path = run_dir / "file_inventory" / f"{inventory_slug(result)}.json"
         inventory = read_json(inventory_path) if inventory_path.exists() else None
+        for field in ("artifact_schema_version", "inventory_schema_version"):
+            if result.get(field) != manifest.get(field):
+                failures.append(f"{url}: result {field} differs from the manifest")
+        if inventory is not None and inventory.get("inventory_schema_version") != manifest.get("inventory_schema_version"):
+            failures.append(f"{url}: inventory_schema_version differs from the manifest")
+        if position:
+            digest.update(b",")
+        digest.update(json.dumps(
+            normalized_repository(result, inventory), sort_keys=True, separators=(",", ":")
+        ).encode("utf-8"))
         if aggregate["source_files"] is not None:
             if inventory is None:
                 failures.append(f"{url}: successful metrics have no inventory artifact")
             else:
+                if schema_at_least(view.declared_artifact_schema, (1, 5)):
+                    if issue := _inventory_disagreement(result["metrics"], inventory):
+                        failures.append(f"{url}: {issue}")
                 included = sum(bool(record["included_in_metrics"]) for record in inventory["files"])
                 if included != aggregate["source_files"]:
                     failures.append(f"{url}: inventory includes {included}, metrics report {aggregate['source_files']}")
@@ -745,42 +1042,6 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
             if f"| {label} | {rendered} |" not in fact:
                 failures.append(f"{url}: fact sheet {label} mismatch")
 
-        # Structured log events carry the locator, not the subject key, so a
-        # local subject correlates on an empty locator. That is unambiguous for
-        # a single-subject run and ambiguous for several, and the ambiguity is
-        # reported rather than resolved by guessing.
-        if not locator and len(analysis) > 1:
-            failures.append(
-                f"{url}: structured log records no locator and the run has "
-                f"{len(analysis)} subjects, so repository duration cannot be "
-                f"attributed unambiguously"
-            )
-        def _same_subject(event: dict[str, Any]) -> bool:
-            return str(event.get("repository_url") or "") == locator
-
-        starts = [event for event in events if _same_subject(event) and event.get("module") == "acquisition" and event.get("message") == "Repository acquisition started"]
-        ends = [
-            event
-            for event in events
-            if _same_subject(event)
-            and (
-                (
-                    event.get("module") == "analysis"
-                    and str(event.get("message", "")).startswith("Repository analysis")
-                )
-                or (
-                    event.get("module") == "acquisition"
-                    and str(event.get("message", "")).startswith("failed (")
-                )
-            )
-        ]
-        if starts and ends:
-            started = parse_time(starts[0]["timestamp"])
-            ended = parse_time(ends[-1]["timestamp"])
-            durations.append({"subject_key": subject, "repository_url": locator or None, "start_timestamp": starts[0]["timestamp"], "end_timestamp": ends[-1]["timestamp"], "duration_seconds": round((ended - started).total_seconds(), 6)})
-        else:
-            failures.append(f"{url}: structured log cannot establish repository duration")
-
     error_fields = csv_fieldnames(run_dir / "errors.csv")
     flattened_errors = [
         {key: csv_value(error.get(key)) for key in error_fields}
@@ -825,11 +1086,12 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
             failures.append(f"run status and manifest {key} differ")
     if run_status.get("status") != manifest.get("run_status"):
         failures.append("run_status.json and run_manifest.json final status differ")
+    if run_status.get("run_id") != manifest.get("run_id"):
+        failures.append("run_status.json and run_manifest.json run IDs differ")
 
     failures.extend(validate_qualification(run_dir, analysis, manifest, sheet))
 
-    payload = semantic_payload(run_dir)
-    semantic_hash = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    digest.update(b"]}")
     return {
         "run_directory": str(run_dir.resolve()),
         "run_id": manifest.get("run_id"),
@@ -838,7 +1100,7 @@ def validate_run(run_dir: Path) -> dict[str, Any]:
         "failure_count": len(failures),
         "failures": failures,
         "repository_durations": durations,
-        "semantic_sha256": semantic_hash,
+        "semantic_sha256": digest.hexdigest(),
     }
 
 

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterable
 
 from modules.config import git_command_prefix
+from modules.local_source import local_git_environment
 from modules.revision_source import ResolvedRevisionPair
 
 
@@ -69,15 +69,6 @@ _KIND_RANK = {
 }
 
 
-def _environment() -> dict[str, str]:
-    value = dict(os.environ)
-    value.update({
-        "GIT_OPTIONAL_LOCKS": "0",
-        "LC_ALL": "C",
-    })
-    return value
-
-
 def _git(
     source: Path,
     arguments: list[str],
@@ -96,7 +87,7 @@ def _git(
             capture_output=True,
             text=False,
             timeout=timeout,
-            env=_environment(),
+            env={**local_git_environment(), "LC_ALL": "C"},
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise GitExtractionFailed("git_process_failed", type(exc).__name__) from exc
@@ -275,31 +266,37 @@ def _sort_key(item: GitFileChange) -> tuple[str, str, int]:
     return (base, item.head_path or "", _KIND_RANK[item.change_kind])
 
 
-def extract_git_changes(
+def extract_file_changes(
     pair: ResolvedRevisionPair,
     *,
     timeout: int = 300,
-) -> GitChangeSet:
-    """Extract an exact direct tree(base)->tree(head) change set."""
+) -> tuple[GitFileChange, ...]:
+    """Compare trees once, without launching per-file hunk or numstat jobs."""
     completed = _git(
         pair.source,
         [
             "diff", "--raw", "-z", "--no-abbrev", "--no-renames",
-            "--no-ext-diff", "--no-textconv", pair.base.sha, pair.head.sha,
+            "--no-ext-diff", "--no-textconv", pair.base.sha, pair.head.sha, "--",
         ],
         timeout=timeout,
     )
     if completed.returncode != 0:
         raise GitExtractionFailed("raw_diff_failed")
     raw = _parse_raw(completed.stdout)
-    changes = _pair_exact_renames(raw)
+    return tuple(sorted(_pair_exact_renames(raw), key=_sort_key))
+
+
+def extract_git_changes(
+    pair: ResolvedRevisionPair,
+    *,
+    timeout: int = 300,
+) -> GitChangeSet:
+    """Extract an exact direct tree(base)->tree(head) change set."""
+    changes = extract_file_changes(pair, timeout=timeout)
     with_hunks = [
         _extract_hunks(pair, item, timeout=timeout) for item in changes
     ]
-    return GitChangeSet(
-        status="complete",
-        file_changes=tuple(sorted(with_hunks, key=_sort_key)),
-    )
+    return GitChangeSet(status="complete", file_changes=tuple(with_hunks))
 
 
 __all__ = [
@@ -308,5 +305,6 @@ __all__ = [
     "GitFileChange",
     "GitHunk",
     "HunkRange",
+    "extract_file_changes",
     "extract_git_changes",
 ]

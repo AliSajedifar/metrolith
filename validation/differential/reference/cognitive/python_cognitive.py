@@ -56,6 +56,8 @@ def _contains_match(node: ast.AST) -> bool:
 
 
 def main(listing: str, root: str) -> int:
+    from importlib.metadata import version
+
     from cognitive_complexity.api import get_cognitive_complexity
 
     base = Path(root)
@@ -101,7 +103,11 @@ def main(listing: str, root: str) -> int:
                 }
             )
 
-    json.dump({"rows": rows, "unreadable_files": unreadable}, sys.stdout)
+    json.dump({
+        "reference_version": version("cognitive-complexity"),
+        "rows": rows,
+        "unreadable_files": unreadable,
+    }, sys.stdout)
     return 0
 
 

@@ -21,13 +21,10 @@ All individual functionality is delegated to modules in /modules.
 
 import argparse
 import hashlib
-import importlib.metadata
+from importlib import import_module
 import json
-import os
-import platform
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
@@ -51,20 +48,18 @@ from modules.metric_warnings import assess_metric_warnings, detect_framework_mar
 from modules.benchmark_runner import run_benchmark
 from modules.preflight import EXIT_PREFLIGHT_REFUSED, PreflightRefused
 from modules.config import (
-    POLICY_PATH,
+    DEFAULT_GIT_TIMEOUT_SECONDS,
     PROGRAM_VERSION,
     SUPPORTED_LANGUAGES,
-    SUPPORTED_PYTHON_MINOR,
     AnalysisConfig,
     resolve_environment_value,
-    supported_python_version,
 )
-from modules.core_metrics import validate_parser_initialization
 from modules.repository_input import (
     RepositorySpec,
     canonicalize_github_url,
     load_repositories_csv,
     migrate_legacy_inputs,
+    normalize_remote_commit,
 )
 from modules.acquisition import acquire_repository
 from modules.inventory import RepositoryInventory
@@ -812,6 +807,54 @@ def _add_path_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--temp-dir", help="Override the workspace temporary worktree root")
 
 
+_LANGUAGES = {language.lower(): language for language in SUPPORTED_LANGUAGES}
+
+
+def _positive_integer(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return number
+
+
+def _add_source_limits(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--git-timeout",
+        type=_positive_integer,
+        metavar="SECONDS",
+        help=f"Timeout per Git acquisition command (default: {DEFAULT_GIT_TIMEOUT_SECONDS})",
+    )
+    parser.add_argument(
+        "--max-source-file-size", type=_positive_integer, metavar="BYTES",
+        help="Maximum source file size to parse, in bytes",
+    )
+
+
+def _add_measurement_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--expected-language",
+        type=str.lower,
+        choices=_LANGUAGES,
+        help="Optional primary-language expectation for a single source (case-insensitive)",
+    )
+    parser.add_argument(
+        "--architecture-type",
+        choices=["monolith", "microservices", "unknown"],
+        default="unknown",
+        help="Research metadata label for a single source (default: unknown)",
+    )
+    _add_source_limits(parser)
+    parser.add_argument(
+        "--full-inventory",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable the forensic inventory in metrics mode",
+    )
+
+
 def _record_analyze_source(argv, parser, source):
     """Keep replay options while recording the resolved local source locator.
 
@@ -846,14 +889,11 @@ def _record_analyze_source(argv, parser, source):
 
 
 def _config_from_args(args: argparse.Namespace) -> AnalysisConfig:
+    cache_root = getattr(args, "cache_root", None) or getattr(args, "raw_data_dir", None)
     return AnalysisConfig.from_env(
         workspace=Path(args.workspace) if getattr(args, "workspace", None) else None,
         output_root=Path(args.output_root) if getattr(args, "output_root", None) else None,
-        cache_root=(
-            Path(args.cache_root or getattr(args, "raw_data_dir", None))
-            if args.cache_root or getattr(args, "raw_data_dir", None)
-            else None
-        ),
+        cache_root=Path(cache_root) if cache_root else None,
         temporary_directory=Path(args.temp_dir) if getattr(args, "temp_dir", None) else None,
         workers=getattr(args, "workers", None),
         log_level=getattr(args, "log_level", None),
@@ -885,7 +925,9 @@ def doctor_report(config: AnalysisConfig) -> dict[str, object]:
     """
     from modules import preflight
 
-    report = preflight.stage_a(config, acquisition_mode="latest")
+    # No acquisition is planned. The selected source mode decides whether Git
+    # is mandatory when an analysis actually starts.
+    report = preflight.stage_a(config, acquisition_mode=None)
     checks = [check.as_dict() for check in report.checks]
     return {
         "healthy": not report.refused,
@@ -919,7 +961,7 @@ def render_doctor_text(report: dict[str, object], *, details: bool = False) -> s
     ]
     remediation = {
         "python_runtime": "Use a supported Python runtime and reinstall the wheel.",
-        "git": "Install Git and make `git` available on PATH.",
+        "git": "Install Git on PATH for worktrees, revisions, history or remote acquisition. Plain directories work without Git.",
         "workspace_directory": "Choose a writable workspace with --workspace.",
         "cache_directory": "Choose a writable cache root with --cache-root.",
         "temporary_directory": "Choose a writable temporary root with --temp-dir.",
@@ -955,6 +997,15 @@ def _quickstart_specs(language: str | None = None) -> list[RepositorySpec]:
         for spec in specs
         if spec.expected_language and spec.expected_language.casefold() == language.casefold()
     ]
+
+
+def _run_failed(summary: dict) -> bool:
+    """An intact Run can record a completely unsuccessful measurement."""
+    return summary.get("status") == "failed" or (
+        bool(summary.get("failure_count"))
+        and not summary.get("success_count")
+        and not summary.get("partial_count")
+    )
 
 
 def _print_completion_summary(summary: dict[str, object], *, single: bool) -> None:
@@ -1044,7 +1095,33 @@ def _print_completion_summary(summary: dict[str, object], *, single: bool) -> No
     print(f"Next: {next_command}")
 
 
-def build_cli():
+# Command names and module names are a closed registry. Root help, release
+# checks and library callers build the full parser. A concrete invocation can
+# register just its own extension without loading unrelated analysis engines.
+_COMMAND_MODULES = {
+    "schema": "schema_command",
+    "explain": "explain_command",
+    "reproduce": "reproduce_command",
+    "report": "report_command",
+    "perf": "performance_command",
+    "diff": "diff_command",
+    "policy": "policy_command",
+    "baseline": "baseline_command",
+    "check": "check_command",
+    "hotspots": "hotspots_command",
+    "duplication": "duplication_command",
+    "changed": "changed_command",
+    "evolution": "evolution_command",
+    "sensitivity": "sensitivity_command",
+    "backtest": "backtest_command",
+    "lineage": "lineage_command",
+    "dossier": "dossier_command",
+    "trust": "trust_command",
+}
+_WORKSPACE_COMMANDS = {"changed", "diff", "evolution", "sensitivity", "backtest", "lineage"}
+
+
+def build_cli(*, for_command: str | None = None):
     parser = argparse.ArgumentParser(
         prog="metrolith",
         usage="%(prog)s [--version] COMMAND ...",
@@ -1060,6 +1137,7 @@ def build_cli():
         epilog="""Task-oriented commands:
   Start and inspect       analyze, report, explain, doctor
   Add evidence            duplication, hotspots, changed
+  Study code history      evolution, sensitivity, backtest, lineage
   Govern                  policy, check, baseline, trust
   Compare and reproduce   validate, compare, diff, reproduce, dossier, schema
   Pipeline maintenance    run, audit, migrate-input, perf, example, menu
@@ -1079,6 +1157,9 @@ whole run bundles are not promised to be byte-identical.""",
         action="version",
         version=f"Metrolith {PROGRAM_VERSION}",
     )
+
+    if for_command == "--version":
+        return parser
 
     sub = parser.add_subparsers(dest="command")
 
@@ -1109,33 +1190,18 @@ whole run bundles are not promised to be byte-identical.""",
         "--commit",
         "--commit-sha",
         dest="commit_sha",
-        help="Analyze this commit (required for frozen/offline single-repository mode)",
+        type=_parse_remote_commit,
+        help="Analyze a GitHub commit ID with 7 to 40 hexadecimal digits (required for frozen/offline --repo)",
     )
-    run.add_argument(
-        "--expected-language",
-        choices=[language.lower() for language in SUPPORTED_LANGUAGES],
-        help="Optional primary-language expectation for --repo",
-    )
-    run.add_argument(
-        "--architecture-type",
-        choices=["monolith", "microservices", "unknown"],
-        default="unknown",
-        help="Research metadata label for --repo (default: unknown)",
-    )
+    _add_measurement_options(run)
     run.add_argument("--workers", type=int, default=None, help="Bounded repository workers (default: 1)")
     _add_path_options(run)
     run.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
-    run.add_argument(
-        "--git-timeout",
-        type=int,
-        help="Timeout in seconds for every Git subprocess (default: 900)",
-    )
     run.add_argument(
         "--git-retries",
         type=int,
         help="Maximum attempts for transient remote Git failures (default: 3)",
     )
-    run.add_argument("--max-source-file-size", type=int, help="Maximum source file bytes to parse")
     run.add_argument(
         "--acquisition-deadline",
         type=int,
@@ -1150,12 +1216,6 @@ whole run bundles are not promised to be byte-identical.""",
         "--heartbeat-seconds",
         type=int,
         help="Heartbeat repeat interval for long stages (default: 60)",
-    )
-    run.add_argument(
-        "--full-inventory",
-        action="store_true",
-        default=None,
-        help="Record the slower forensic inventory in metrics mode",
     )
     run.add_argument(
         "--require-clean-profiler",
@@ -1197,14 +1257,15 @@ whole run bundles are not promised to be byte-identical.""",
             "Analyze one local source state through the canonical pipeline without "
             "modifying the source. Exit 0 = completed (including an explicitly "
             "partial run), 1 = failed, 2 = invalid source/usage, and 4 = environment "
-            "preflight refused. Git must be on PATH even for non-Git directory snapshots; "
-            "the analyzed directory need not be a Git repository."
+            "preflight refused. Plain directories can be analyzed without Git. "
+            "Worktrees and committed revisions require Git on PATH."
         ),
     )
     analyze.add_argument(
         "path", help="Local path to a source directory or Git repository"
     )
-    analyze.add_argument(
+    source_selection = analyze.add_mutually_exclusive_group()
+    source_selection.add_argument(
         "--revision",
         help=(
             "Analyze this exact committed revision instead of the working tree. "
@@ -1212,7 +1273,7 @@ whole run bundles are not promised to be byte-identical.""",
             "never modified."
         ),
     )
-    analyze.add_argument(
+    source_selection.add_argument(
         "--tracked-only",
         action="store_true",
         help=(
@@ -1227,17 +1288,7 @@ whole run bundles are not promised to be byte-identical.""",
             "that a local clone and a remote repository are the same subject."
         ),
     )
-    analyze.add_argument(
-        "--expected-language",
-        choices=[language.lower() for language in SUPPORTED_LANGUAGES],
-        help="Optional primary-language expectation",
-    )
-    analyze.add_argument(
-        "--architecture-type",
-        choices=["monolith", "microservices", "unknown"],
-        default="unknown",
-        help="Research metadata label (default: unknown)",
-    )
+    _add_measurement_options(analyze)
     _add_path_options(analyze)
     analyze.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"])
 
@@ -1303,7 +1354,7 @@ whole run bundles are not promised to be byte-identical.""",
     example_run = example_sub.add_parser(
         "run", help="Run the network-free local tutorial or a frozen remote example",
         description=(
-            "Run a packaged example. Git must be on PATH, including for --local. "
+            "Run a packaged example. Only remote examples require Git. "
             "The local tutorial needs no network after installation. Exit 0 = "
             "completed (possibly partial), 1 = failed including preflight refusal, "
             "2 = invalid command-line usage."
@@ -1312,6 +1363,7 @@ whole run bundles are not promised to be byte-identical.""",
     example_choice = example_run.add_mutually_exclusive_group()
     example_choice.add_argument(
         "--language",
+        type=str.lower,
         choices=["java", "javascript", "python", "go"],
         default="java",
     )
@@ -1319,7 +1371,7 @@ whole run bundles are not promised to be byte-identical.""",
     example_choice.add_argument(
         "--local",
         action="store_true",
-        help="Run the packaged Python/JavaScript tutorial without network access (Git required)",
+        help="Run the packaged Python/JavaScript tutorial without Git or network access",
     )
     example_run.add_argument(
         "--acquisition-mode",
@@ -1379,54 +1431,22 @@ whole run bundles are not promised to be byte-identical.""",
 
     compare = sub.add_parser("compare", help="Compare two or more Metrolith runs")
     compare.add_argument("run_directories", nargs="+", type=Path)
-    # Default N-run behaviour is unchanged; --explain adds a two-run mode with
-    # its own documented exit-code contract (plan section 15.1).
+    # The N-run comparison emits JSON. Explain mode adds a two-run report.
     from modules.cli import compare_command as _compare_command
 
     _compare_command.add_explain_arguments(compare)
 
-    # Handlers live under modules.cli (plan section 20); pipeline.py only
-    # assembles the parser and delegates.
-    from modules.cli import (
-        changed_command, check_command, diff_command, dossier_command, duplication_command,
-        explain_command, hotspots_command,
-        performance_command, policy_command, report_command, reproduce_command,
-        schema_command, trust_command,
-    )
-
-    schema_command.add_parser(sub)
-    explain_command.add_parser(sub)
-    reproduce_command.add_parser(sub)
-    report_command.add_parser(sub)
-    performance_command.add_parser(sub)
-    # `diff` needs the workspace/output path options because it may run two
-    # analyses; `compare` does not, because it only reads existing runs.
-    _add_path_options(diff_command.add_parser(sub))
-    # `policy` reads a published run and needs no workspace paths.
-    policy_command.add_parser(sub)
-
-    from modules.cli import baseline_command
-
-    baseline_command.add_parser(sub)
-    # `check` likewise reads a published run only. It never re-analyzes: a gate
-    # that measured would be a second measurement path.
-    check_command.add_parser(sub)
-    # `hotspots` is a derived read-only consumer. It loads existing metric
-    # ledgers and Git objects; it never invokes repository measurement.
-    hotspots_command.add_parser(sub)
-    # `duplication` analyzes one immutable local source snapshot and emits a
-    # standalone result. It does not create or modify a run bundle.
-    duplication_command.add_parser(sub)
-    # `changed` compares two explicit commits, reuses canonical metric runs,
-    # and emits a standalone derived document. It is not a Policy gate.
-    changed_command.add_parser(sub)
-    # `dossier` composes evidence that already exists. It reads one run through
-    # the same artifact reader as `report` and admits optional standalone
-    # documents beside it; it analyzes nothing and merges nothing.
-    dossier_command.add_parser(sub)
-    # `trust receipt create` consumes already-produced canonical evidence and
-    # binds it to a finalized run. It performs no Hotspot/Duplication analysis.
-    trust_command.add_parser(sub)
+    if for_command in sub.choices:
+        return parser
+    # For unknown tokens keep argparse's complete list of suggestions.
+    for name, module in _COMMAND_MODULES.items():
+        if for_command in _COMMAND_MODULES and name != for_command:
+            continue
+        command_parser = import_module(f"modules.cli.{module}").add_parser(sub)
+        if name in _WORKSPACE_COMMANDS:
+            _add_path_options(command_parser)
+        if name in _WORKSPACE_COMMANDS or name == "duplication":
+            _add_source_limits(command_parser)
 
     return parser
 
@@ -1439,6 +1459,13 @@ _LEGACY_RUN_STEPS = frozenset({
     "metadata", "clone", "static", "endpoints", "deployability", "db",
     "coverage", "classify", "export", "facts",
 })
+
+
+def _parse_remote_commit(value: str) -> str:
+    try:
+        return normalize_remote_commit(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _parse_run_step(value: str) -> str:
@@ -1478,30 +1505,28 @@ def main():
 
 
 def _main():
-    parser = build_cli()
+    parser = build_cli(for_command=sys.argv[1] if len(sys.argv) > 1 else None)
     args = parser.parse_args()
+
+    def configuration() -> AnalysisConfig:
+        # Offline review and help must not depend on acquisition settings.
+        try:
+            return _config_from_args(args)
+        except (ValueError, OSError) as exc:
+            parser.error(f"invalid configuration: {_terminal_error(exc)}")
 
     if args.command == "run":
         try:
-            config = _config_from_args(args)
+            config = configuration()
             repository_specs = None
             single_repository = bool(args.repo)
             if args.repo:
-                language = next(
-                    (
-                        candidate
-                        for candidate in SUPPORTED_LANGUAGES
-                        if args.expected_language
-                        and candidate.casefold() == args.expected_language.casefold()
-                    ),
-                    None,
-                )
                 repository_specs = [
                     RepositorySpec(
                         url=canonicalize_github_url(args.repo),
                         architecture_type=args.architecture_type,
-                        expected_language=language,
-                        commit_sha=args.commit_sha.strip().lower() if args.commit_sha else None,
+                        expected_language=_LANGUAGES.get(args.expected_language),
+                        commit_sha=args.commit_sha,
                         enabled=True,
                     )
                 ]
@@ -1524,7 +1549,7 @@ def _main():
                 ),
             )
             _print_completion_summary(summary, single=single_repository)
-            if summary["status"] == "failed":
+            if _run_failed(summary):
                 sys.exit(1)
         except PreflightRefused as refusal:
             # A capability refusal is not an analysis failure and not a usage
@@ -1555,14 +1580,20 @@ def _main():
         else:
             try:
                 if args.local:
-                    from importlib.resources import as_file, files
+                    from importlib.resources import files
+                    from tempfile import TemporaryDirectory
 
                     print(
                         "Tutorial input only: this packaged fixture is not "
                         "benchmark or research evidence."
                     )
                     resource = files("examples").joinpath("local_project")
-                    with as_file(resource) as fixture:
+                    # The example must use the same two packaged inputs even
+                    # in an editable install inside a Git worktree.
+                    with TemporaryDirectory(prefix="metrolith_example_") as folder:
+                        fixture = Path(folder)
+                        for filename in ("app.py", "web.js"):
+                            (fixture / filename).write_bytes(resource.joinpath(filename).read_bytes())
                         specs = [RepositorySpec(
                             url="",
                             architecture_type="unknown",
@@ -1572,7 +1603,7 @@ def _main():
                         )]
                         summary = run_benchmark(
                             repository_specs=specs,
-                            config=_config_from_args(args),
+                            config=configuration(),
                             acquisition_mode="offline",
                             execution_mode="metrics",
                             command_line_arguments=sys.argv[1:],
@@ -1588,20 +1619,20 @@ def _main():
                         raise ValueError(f"No packaged example for {args.language}")
                     summary = run_benchmark(
                         repository_specs=specs,
-                        config=_config_from_args(args),
+                        config=configuration(),
                         acquisition_mode=args.acquisition_mode,
                         execution_mode="metrics",
                         command_line_arguments=sys.argv[1:],
                         single_repository=len(specs) == 1,
                     )
                 _print_completion_summary(summary, single=len(specs) == 1)
-                if summary["status"] == "failed":
+                if _run_failed(summary):
                     raise SystemExit(1)
             except Exception as exc:
                 print(f"[ERROR] Example run failed: {_terminal_error(exc)}", file=sys.stderr)
                 raise SystemExit(1)
     elif args.command == "doctor":
-        report = doctor_report(_config_from_args(args))
+        report = doctor_report(configuration())
         if getattr(args, "format", "json") == "text":
             print(render_doctor_text(report, details=bool(getattr(args, "details", False))))
         else:
@@ -1668,7 +1699,7 @@ def _main():
     elif args.command == "duplication":
         from modules.cli import duplication_command
 
-        raise SystemExit(duplication_command.handle(args))
+        raise SystemExit(duplication_command.handle(args, config=configuration()))
     elif args.command == "trust":
         from modules.cli import trust_command
 
@@ -1676,7 +1707,27 @@ def _main():
     elif args.command == "changed":
         from modules.cli import changed_command
 
-        raise SystemExit(changed_command.handle(args, _config_from_args(args)))
+        raise SystemExit(changed_command.handle(args, configuration()))
+    elif args.command == "evolution":
+        from modules.cli import evolution_command
+
+        config = None if args.from_json is not None else configuration()
+        raise SystemExit(evolution_command.handle(args, config))
+    elif args.command == "sensitivity":
+        from modules.cli import sensitivity_command
+
+        config = configuration() if args.source is not None else None
+        raise SystemExit(sensitivity_command.handle(args, config))
+    elif args.command == "backtest":
+        from modules.cli import backtest_command
+
+        config = configuration() if args.source is not None else None
+        raise SystemExit(backtest_command.handle(args, config))
+    elif args.command == "lineage":
+        from modules.cli import lineage_command
+
+        config = configuration() if args.source is not None else None
+        raise SystemExit(lineage_command.handle(args, config))
     elif args.command == "dossier":
         from modules.cli import dossier_command
 
@@ -1684,64 +1735,40 @@ def _main():
     elif args.command == "diff":
         from modules.cli import diff_command
 
-        raise SystemExit(diff_command.handle(args, _config_from_args(args)))
+        raise SystemExit(diff_command.handle(args, configuration()))
     elif args.command == "compare":
         if getattr(args, "explain", False):
             from modules.cli import compare_command
 
             raise SystemExit(compare_command.handle(args))
+        if args.repository is not None:
+            parser.error("compare --repo requires --explain and exactly two run directories")
         if len(args.run_directories) < 2:
             parser.error("compare requires at least two run directories")
         try:
-            from validation.scripts.compare_semantic_runs import differences
-            from validation.scripts.validate_outputs import semantic_payload
+            from validation.scripts.compare_semantic_runs import compare_runs
 
-            baseline = args.run_directories[0].resolve()
-            baseline_payload = semantic_payload(baseline)
-            comparisons = []
-            for candidate_value in args.run_directories[1:]:
-                candidate = candidate_value.resolve()
-                mismatch = differences(baseline_payload, semantic_payload(candidate))
-                comparisons.append(
-                    {
-                        "baseline": str(baseline),
-                        "candidate": str(candidate),
-                        "semantically_equal": not mismatch,
-                        "difference_count": len(mismatch),
-                        "differences": mismatch,
-                    }
-                )
-            report = {
-                "all_semantically_equal": all(
-                    item["semantically_equal"] for item in comparisons
-                ),
-                "comparisons": comparisons,
-            }
-            print(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True))
-            if not report["all_semantically_equal"]:
-                raise SystemExit(1)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            report = compare_runs(args.run_directories[0], args.run_directories[1:])
+        except (OSError, ValueError) as exc:
             print(f"[ERROR] Comparison failed: {_terminal_error(exc)}", file=sys.stderr)
+            raise SystemExit(3)
+        print(json.dumps(report, indent=2, ensure_ascii=False, sort_keys=True))
+        if not report["all_semantically_equal"]:
             raise SystemExit(1)
     elif args.command == "analyze":
+        from modules.local_source import is_plain_directory
+
         try:
-            language = next(
-                (
-                    candidate
-                    for candidate in SUPPORTED_LANGUAGES
-                    if args.expected_language
-                    and candidate.casefold() == args.expected_language.casefold()
-                ),
-                None,
-            )
             source = Path(args.path).expanduser().resolve()
             if not source.is_dir():
                 print(f"[ERROR] Not a directory: {source}. Choose an existing source directory, then rerun.", file=sys.stderr)
                 sys.exit(2)
+            if args.tracked_only and is_plain_directory(source):
+                parser.error("--tracked-only requires a Git worktree")
             spec = RepositorySpec(
                 url="",
                 architecture_type=args.architecture_type,
-                expected_language=language,
+                expected_language=_LANGUAGES.get(args.expected_language),
                 enabled=True,
                 local_path=str(source),
                 revision=args.revision,
@@ -1750,13 +1777,13 @@ def _main():
             )
             summary = run_benchmark(
                 repository_specs=[spec],
-                config=_config_from_args(args),
+                config=configuration(),
                 acquisition_mode="offline",
                 command_line_arguments=_record_analyze_source(sys.argv[1:], parser, source),
                 single_repository=True,
             )
             _print_completion_summary(summary, single=True)
-            if summary["status"] == "failed":
+            if _run_failed(summary):
                 sys.exit(1)
         except PreflightRefused as refusal:
             print(

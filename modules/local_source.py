@@ -1,24 +1,12 @@
 """Local source acquisition: exact revisions, worktree snapshots, plain directories.
 
-Every mode materializes an **Metrolith-controlled snapshot** and measures that.
+Every mode materializes a **Metrolith-controlled snapshot** and measures that.
 Nothing parses files that remain live and mutable under the user's editor, and
 nothing writes to the user's repository.
 
-Why not ``git worktree add``
-============================
-
-The obvious way to check out a revision from a local repository is
-``git worktree add``. It is rejected here because it **mutates the user's
-repository**: it records metadata under ``.git/worktrees/``, and a crashed or
-killed run leaves that behind for the user to discover and prune. Analysis is a
-read-only question and must not leave scars on its subject.
-
-Instead the revision is streamed out with ``git archive``, which reads the object
-database and writes a tarball to Metrolith-controlled storage. No refs, no index,
-no worktree metadata, no network.
-
-What "snapshot" claims, and what it does not
-============================================
+A committed snapshot reads the tree and verifies each selected Git blob. This avoids
+writing worktree metadata in the source and keeps export-ignore, export-subst
+and checkout filters from changing what a recorded commit means.
 
 For :data:`SourceMode.LOCAL_WORKTREE_SNAPSHOT` Metrolith copies the selected
 files and then analyzes and hashes **the copy it captured**. It does not claim
@@ -41,17 +29,22 @@ than the software.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import re
 import shutil
 import stat
 import subprocess
-import tarfile
 import tempfile
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
+from modules.config import DEFAULT_GIT_TIMEOUT_SECONDS
 from modules.vocabularies import SourceMode, WorkingTreeState
 
 
@@ -80,19 +73,42 @@ class LocalSnapshot:
 
     @property
     def inventory_options(self) -> dict:
-        return {"git_entries": self.git_entries, "native_links": self.native_links}
+        return {
+            "git_entries": self.git_entries,
+            "native_links": self.native_links,
+            "directory_snapshot": self.source_mode is SourceMode.LOCAL_DIRECTORY_SNAPSHOT,
+            "committed_tree": self.source_mode is SourceMode.LOCAL_GIT_REVISION,
+        }
 
 
-def _git(arguments: list[str], cwd: Path, *, binary: bool = False):
+def local_git_environment() -> dict[str, str]:
+    """Bind local reads to the requested repository and original Git objects.
+
+    An invocation from a hook may have inherited the caller's repository,
+    index or object store. A local replacement ref can otherwise make the
+    same recorded SHA denote different bytes on two machines.
+    """
+    env = dict(os.environ)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_SHALLOW_FILE", "GIT_NAMESPACE", "GIT_PREFIX"):
+        env.pop(key, None)
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
+    return env
+
+
+def _git(arguments: list[str], cwd: Path, *, timeout: int):
     from modules.config import git_command_prefix
 
     try:
         return subprocess.run(
             [*git_command_prefix(), "-C", str(cwd), *arguments],
+            env=local_git_environment(),
             check=True,
             capture_output=True,
-            text=not binary,
-            timeout=300,
+            encoding="utf-8",
+            errors="backslashreplace",
+            timeout=timeout,
         )
     except subprocess.CalledProcessError as exc:
         detail = exc.stderr if isinstance(exc.stderr, str) else ""
@@ -103,87 +119,205 @@ def _git(arguments: list[str], cwd: Path, *, binary: bool = False):
         raise LocalSourceError(f"git is unusable: {exc}") from exc
 
 
-def is_git_repository(path: Path) -> bool:
-    from modules.config import git_command_prefix
+def is_plain_directory(path: Path) -> bool:
+    """Prove that a local directory can be captured without Git.
 
-    try:
-        completed = subprocess.run(
-            [*git_command_prefix(), "-C", str(path), "rev-parse", "--is-inside-work-tree"],
-            check=False, capture_output=True, text=True, timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise LocalSourceError(f"git source inspection failed: {exc}") from exc
-    if completed.returncode == 0:
-        return completed.stdout.strip() == "true"
-    if "not a git repository" in completed.stderr.lower():
+    An ancestor may own the worktree and a linked worktree may have a .git
+    *file*. Unreadable metadata is inconclusive, so Git must decide it.
+    """
+    def present(candidate: Path) -> bool:
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    root = Path(path).resolve()
+    if not root.is_dir():
         return False
-    raise LocalSourceError(f"git source inspection failed: {completed.stderr.strip()[:300]}")
+    try:
+        for directory in (root, *root.parents):
+            if directory.name.casefold() == ".git" or present(directory / ".git"):
+                return False
+            if present(directory / "HEAD") and present(directory / "objects"):
+                return False
+    except OSError:
+        return False
+    return True
 
 
-def classify_local_source(path: Path, *, revision: str | None) -> SourceMode:
+def _repository_kind(path: Path, *, timeout: int = DEFAULT_GIT_TIMEOUT_SECONDS) -> str:
+    if is_plain_directory(path):
+        return "directory"
+    result = _git(
+        ["rev-parse", "--is-inside-work-tree", "--is-bare-repository"], path, timeout=timeout,
+    )
+    match result.stdout.splitlines():
+        case ["true", "false"]:
+            return "worktree"
+        case ["false", "true"]:
+            return "bare"
+        case _:
+            raise LocalSourceError("choose a Git worktree or a bare repository with --revision")
+
+
+def is_git_repository(path: Path, *, timeout: int = DEFAULT_GIT_TIMEOUT_SECONDS) -> bool:
+    return _repository_kind(path, timeout=timeout) == "worktree"
+
+
+def classify_local_source(
+    path: Path, *, revision: str | None, timeout: int = DEFAULT_GIT_TIMEOUT_SECONDS,
+) -> SourceMode:
     """Decide the source mode from the path and what was asked for."""
     resolved = Path(path).resolve()
     if not resolved.is_dir():
         raise LocalSourceError(f"not a directory: {resolved}")
-    if not is_git_repository(resolved):
-        if revision:
+    kind = _repository_kind(resolved, timeout=timeout)
+    if revision is not None:
+        if not revision.strip():
+            raise LocalSourceError("--revision must name a commit")
+        if kind == "directory":
             raise LocalSourceError(
                 f"--revision was requested but {resolved} is not a Git repository"
             )
+        return SourceMode.LOCAL_GIT_REVISION
+    if kind == "bare":
+        raise LocalSourceError("a bare repository has no working tree. Supply --revision")
+    if kind == "directory":
         return SourceMode.LOCAL_DIRECTORY_SNAPSHOT
-    return (
-        SourceMode.LOCAL_GIT_REVISION if revision
-        else SourceMode.LOCAL_WORKTREE_SNAPSHOT
-    )
+    return SourceMode.LOCAL_WORKTREE_SNAPSHOT
 
 
-def _resolve_revision(repository: Path, revision: str) -> tuple[str, str]:
+def _resolve_revision(repository: Path, revision: str, *, timeout: int) -> tuple[str, str]:
     try:
-        sha = _git(["rev-parse", "--verify", f"{revision}^{{commit}}"], repository).stdout.strip()
+        sha = _git(
+            ["rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"],
+            repository, timeout=timeout,
+        ).stdout.strip()
     except LocalSourceError as exc:
         raise LocalSourceError(f"revision {revision!r} could not be resolved: {exc}") from exc
-    if not sha:
+    if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha):
         raise LocalSourceError(f"revision could not be resolved: {revision}")
     return sha, revision
 
 
-def _materialize_revision(repository: Path, sha: str, destination: Path) -> None:
-    """Stream a committed revision out of the object database.
+def _write_blob(stream, target: Path, oid: str) -> None:
+    """Verify one cat-file frame while copying it with bounded memory."""
+    header = stream.readline(128).split()
+    if (
+        len(header) != 3 or header[:2] != [oid.encode("ascii"), b"blob"]
+        or not header[2].isdigit()
+    ):
+        raise LocalSourceError(f"Git blob {oid} is missing or malformed")
+    size = int(header[2])
+    digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", usedforsecurity=False)
+    digest.update(f"blob {size}\0".encode("ascii"))
+    remaining = size
+    # Exclusive creation also rejects two names that alias on this filesystem.
+    with target.open("xb") as output:
+        while remaining:
+            block = stream.read(min(remaining, 1024 * 1024))
+            if not block:
+                raise LocalSourceError(f"Git blob {oid} is truncated")
+            output.write(block)
+            digest.update(block)
+            remaining -= len(block)
+    if stream.read(1) != b"\n" or digest.hexdigest() != oid:
+        raise LocalSourceError(f"Git blob {oid} does not match the recorded tree")
 
-    `git archive` reads objects and writes a tarball. It creates no ref, no
-    index entry and no `.git/worktrees` metadata, so the user's repository is
-    left exactly as it was found.
+
+def _revision_parent(
+    parent: str, destination: Path, visible: dict[str, bool], nested: set[str], policy,
+) -> None:
+    """Create each visible directory once and retain the first pruned boundary."""
+    from modules.inventory import _pruned_directory_reason
+
+    pending = []
+    while parent not in visible:
+        pending.append(parent)
+        parent = parent.rpartition("/")[0]
+    keep = visible[parent]
+    for relative in reversed(pending):
+        if keep:
+            target = destination / relative
+            # Exclusive creation catches directory aliases on case-folding disks.
+            target.mkdir()
+            if relative in nested:
+                (target / ".hg").touch()
+                keep = False
+            else:
+                keep = _pruned_directory_reason(Path(relative), policy) is None
+        visible[relative] = keep
+
+
+def _materialize_revision(
+    repository: Path, entries: dict[str, tuple[str, str]], destination: Path, config
+) -> None:
+    """Read the actual tree objects without archive attributes or checkout filters.
+
+    The request stream is a temporary file so large trees cannot deadlock on
+    two full pipes. Only one chunk of blob data is needed at a time. Git links
+    become inert file content and submodules remain empty directory markers.
     """
-    destination.mkdir(parents=True, exist_ok=True)
-    archive = destination.parent / f"{destination.name}.tar"
-    completed = _git(["archive", "--format=tar", "-o", str(archive), sha], repository,
-                     binary=True)
-    del completed
+    from modules.config import git_command_prefix
+
+    targets = []
+    visible = {"": True}
+    # Inventory gives nested repositories precedence over exclusion rules.
+    # Preserve this evidence without materializing the nested files.
+    marker = re.compile(r"/\.hg(?:/|$)", re.IGNORECASE if os.name == "nt" else 0)
+    nested = {name[:match.start()] for name in entries if (match := marker.search(name))}
     try:
-        with tarfile.open(archive, "r") as handle:
-            # `git archive` emits only regular files, symlinks and directories,
-            # all repository-relative; still filtered so a crafted archive
-            # cannot escape the destination.
-            for member in handle:
-                # Excluded links need no native-link privilege, and their
-                # targets must never be extracted or dereferenced.
-                if member.issym():
-                    target = destination / member.name
-                    target.resolve().relative_to(destination.resolve())
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(member.linkname.encode("utf-8"))
+        with tempfile.TemporaryFile(dir=destination.parent) as requests:
+            for relative, (mode, oid) in entries.items():
+                parts = relative.split("/")
+                if (
+                    Path(relative).anchor or any(p in {"", ".", ".."} for p in parts)
+                    or any(p.casefold() == ".git" for p in parts)
+                    or (os.name == "nt" and ("\\" in relative or os.path.isreserved(relative)))
+                    or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", oid)
+                ):
+                    raise LocalSourceError(f"unrepresentable Git tree entry: {relative!r}")
+                parent = relative.rpartition("/")[0]
+                if parent not in visible:
+                    _revision_parent(parent, destination, visible, nested, config.exclusion_policy)
+                if not visible[parent]:
+                    continue
+                target = destination / relative
+                if mode == "160000":
+                    target.mkdir()
                 else:
-                    handle.extract(member, destination, filter="data")
-    except (tarfile.TarError, OSError) as exc:
-        raise LocalSourceError(f"revision archive could not be expanded: {exc}") from exc
-    finally:
-        archive.unlink(missing_ok=True)
+                    # ls-tree identifies every other leaf as a blob. Keep
+                    # the original mode as evidence without making local
+                    # files executable or creating native symlinks.
+                    requests.write(oid.encode("ascii") + b"\n")
+                    targets.append((target, oid))
+            if not targets:
+                return
+            requests.seek(0)
+            with subprocess.Popen(
+                [*git_command_prefix(), "-C", str(repository), "cat-file", "--batch"],
+                stdin=requests, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=local_git_environment(),
+            ) as process:
+                timer = threading.Timer(config.git_timeout_seconds, process.kill)
+                timer.daemon = True
+                timer.start()
+                try:
+                    for target, oid in targets:
+                        _write_blob(process.stdout, target, oid)
+                    if process.stdout.read(1) or process.wait():
+                        raise LocalSourceError("Git revision object stream did not finish cleanly")
+                finally:
+                    timer.cancel()
+                    if process.poll() is None:
+                        process.kill()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise LocalSourceError(f"revision tree could not be materialized: {exc}") from exc
 
 
-def _inspect(
-    arguments: list[str], cwd: Path, *, nul_separated: bool = False
-) -> list[str]:
-    """Read worktree state **without** Metrolith's checkout configuration.
+def _inspect(arguments: list[str], cwd: Path, *, timeout: int) -> list[str]:
+    """Read NUL-delimited Git records using the repository's own configuration.
 
     `git_command_prefix()` forces `core.eol=lf` and `core.autocrlf=false` so
     that materialized bytes are identical on every platform. Applying those
@@ -195,10 +329,10 @@ def _inspect(
     try:
         completed = subprocess.run(
             ["git", "-C", str(cwd), *arguments],
+            env=local_git_environment(),
             check=True,
             capture_output=True,
-            text=not nul_separated,
-            timeout=120,
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         detail = getattr(exc, "stderr", None) or str(exc)
@@ -207,26 +341,28 @@ def _inspect(
         raise LocalSourceError(
             f"git {' '.join(arguments[:2])} enumeration failed: {str(detail).strip()[:300]}"
         ) from exc
-    if nul_separated:
-        stdout = completed.stdout
-        if not isinstance(stdout, bytes):
-            raise LocalSourceError("git enumeration returned non-binary path data")
-        return [
-            value
-            for value in stdout.decode("utf-8", errors="surrogateescape").split("\0")
-            if value
-        ]
-    return [line for line in completed.stdout.splitlines() if line]
+    stdout = completed.stdout
+    if not isinstance(stdout, bytes):
+        raise LocalSourceError("git enumeration returned non-binary path data")
+    return [
+        value
+        for value in stdout.decode("utf-8", errors="surrogateescape").split("\0")
+        if value
+    ]
 
 
-def _git_entries(repository: Path, revision: str | None = None) -> dict[str, tuple[str, str]]:
+def _git_entries(
+    repository: Path, revision: str | None = None, *, timeout: int,
+) -> dict[str, tuple[str, str]]:
     arguments = ["ls-tree", "-r", "-z", revision] if revision else ["ls-files", "--stage", "-z"]
     entries = {}
-    for entry in _inspect(arguments, repository, nul_separated=True):
+    for entry in _inspect(arguments, repository, timeout=timeout):
         try:
             metadata, path = entry.split("\t", 1)
             parts = metadata.split()
             mode, oid = parts[0], parts[2] if revision else parts[1]
+            if revision and parts[1] != ("commit" if mode == "160000" else "blob"):
+                raise LocalSourceError(f"unexpected Git object type at {path!r}")
             if not revision and parts[2] != "0":
                 raise LocalSourceError(f"unmerged selected path: {path}")
             entries[path] = (mode, oid)
@@ -235,46 +371,121 @@ def _git_entries(repository: Path, revision: str | None = None) -> dict[str, tup
     return entries
 
 
-def _worktree_files(repository: Path) -> tuple[dict[str, tuple[str, str]], list[str], list[str]]:
-    """Tracked, non-ignored untracked, and modified-tracked paths."""
-    # NUL-delimited output avoids core.quotePath escaping and preserves spaces,
-    # newlines, and Unicode path text across Windows and POSIX hosts.
-    tracked = _git_entries(repository)
-    untracked = _inspect(
+def _worktree_files(
+    repository: Path, *, tracked_only: bool, timeout: int,
+) -> tuple[dict[str, tuple[str, str]], list[str], int, str | None]:
+    """Collect path kinds, non-ignored files and scoped status, even on an unborn branch."""
+    tracked = _git_entries(repository, timeout=timeout)
+    untracked = [] if tracked_only else _inspect(
         ["ls-files", "--others", "--exclude-standard", "-z"],
         repository,
-        nul_separated=True,
+        timeout=timeout,
     )
-    modified = (
-        _inspect(
-            ["diff", "--name-only", "-z", "HEAD"],
-            repository,
-            nul_separated=True,
-        )
-        if tracked
-        else []
+    # A branch header exists even before the first commit or after staging
+    # deletion of the last tracked file. Restrict changes to the chosen subtree.
+    status = _inspect(
+        ["status", "--porcelain=v2", "--branch", "-z", "--no-renames",
+         "--untracked-files=no", "--", "."],
+        repository, timeout=timeout,
     )
-    return tracked, untracked, modified
+    prefix = "# branch.oid "
+    branch = next((row.removeprefix(prefix) for row in status if row.startswith(prefix)), "")
+    if branch != "(initial)" and not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", branch):
+        raise LocalSourceError("Git did not identify the working snapshot's HEAD")
+    modified = sum(not row.startswith("# ") for row in status)
+    return tracked, untracked, modified, None if branch == "(initial)" else branch
+
+
+def _is_link(info: os.stat_result) -> bool:
+    # On Windows, lstat already identifies junctions. Avoid opening the same
+    # filesystem entry a second time for Path.is_junction().
+    return stat.S_ISLNK(info.st_mode) or (
+        os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    )
+
+
+def _check_parents(source: Path, repository: Path) -> None:
+    """Recheck the live path at the point of a read, even for known directories."""
+    for parent in source.parents:
+        if parent == repository:
+            break
+        info = parent.lstat()
+        if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise OSError("selected parent changed to a link or non-directory")
+
+
+def _run_output_filter(source: Path, config) -> Callable[[str], bool]:
+    """Keep local Runs out of plain and untracked input, including a Run in progress.
+
+    Never discard an entire output root. Users may keep ordinary sources next
+    to reports or set the output root to the project itself. Git-tracked paths
+    and exact revisions bypass this filter.
+    """
+    roots = {source / "metrolith-output", config.output_root}
+    prefixes = tuple(
+        root.relative_to(source).as_posix() + "/" if root != source else ""
+        for root in roots if root is not None and root.is_relative_to(source)
+    )
+
+    def metadata(path: Path) -> dict:
+        try:
+            _check_parents(path, source)
+            info = path.lstat()
+            if _is_link(info) or not stat.S_ISREG(info.st_mode):
+                return {}
+            with path.open("rb") as stream:
+                # Only small lifecycle markers are needed for recognition.
+                data = json.loads(stream.read(65536))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, RecursionError):
+            return {}
+
+    @cache
+    def run_id(prefix: str, name: str) -> str | None:
+        match = re.fullmatch(r"\d{8}T\d{6}Z_n\d+_(?:[^/\\]+_)?([0-9a-f]{12})", name)
+        if match:
+            status = metadata(source / prefix / "runs" / name / "run_status.json")
+            if status.get("run_id") == match[1] and isinstance(status.get("status"), str):
+                return match[1]
+        return None
+
+    def is_output(relative: str) -> bool:
+        for prefix in prefixes:
+            if not relative.startswith(prefix):
+                continue
+            child = relative[len(prefix):]
+            if child.startswith("runs/") and run_id(prefix, child[5:].partition("/")[0]):
+                return True
+            if child == "latest_run.json":
+                pointer = metadata(source / relative)
+                target = pointer.get("run_directory")
+                if isinstance(target, str) and target.startswith("runs/"):
+                    known = run_id(prefix, target[5:])
+                    if known and pointer.get("run_id") == known:
+                        return True
+        return False
+
+    return is_output
 
 
 def _copy_selected(repository: Path, relatives: list[str], destination: Path) -> int:
     copied = 0
+    created = {destination}
     for relative in relatives:
         source = repository / relative
         target = destination / relative
         try:
-            # Selection already established existence. A later disappearance
-            # or change of kind cannot become an intentional deletion.
-            if not stat.S_ISREG(source.lstat().st_mode):
+            # A later disappearance or change of kind cannot become an
+            # intentional deletion. Cache only the private destination.
+            _check_parents(source, repository)
+            info = source.lstat()
+            if _is_link(info) or not stat.S_ISREG(info.st_mode):
                 raise OSError("selected file changed kind during preparation")
-            for parent in source.parents:
-                if parent == repository:
-                    break
-                if parent.is_symlink() or parent.is_junction():
-                    raise OSError("selected parent changed to a link")
-            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.parent not in created:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                created.add(target.parent)
             shutil.copy2(source, target, follow_symlinks=False)
-            if target.is_symlink():
+            if _is_link(target.lstat()):
                 raise OSError("selected file changed to a link during copying")
         except OSError as exc:
             raise LocalSourceError(
@@ -285,43 +496,73 @@ def _copy_selected(repository: Path, relatives: list[str], destination: Path) ->
 
 
 def _select_files(source: Path, destination: Path, relatives, entries, config):
-    """Freeze existence before copying; preserve excluded kinds without targets."""
+    """Freeze existence before copying, preserving excluded kinds without targets."""
     from modules.inventory import _pruned_directory_reason
 
     selected = []
     links = {}
+    # Inspect policy and repository boundaries once per directory in this
+    # selection. All copies independently check parents just before reading.
+    parents: dict[Path, bool] = {Path("."): False}
+
+    def excluded(parent: Path) -> bool:
+        if parent in parents:
+            return parents[parent]
+        for relative_dir in (*reversed(parent.parents), parent):
+            if relative_dir in parents:
+                if parents[relative_dir]:
+                    parents[parent] = True
+                    return True
+                continue
+            original = source / relative_dir
+            reason = _pruned_directory_reason(relative_dir, config.exclusion_policy)
+            try:
+                link = _is_link(original.lstat())
+            except (FileNotFoundError, NotADirectoryError):
+                # The last tracked file may have gone away, or an ancestor
+                # may now be a file. Decide the selected path below.
+                link = False
+            # A link or submodule occupies one path. Let the selection of
+            # that entry create its inert evidence, even if a tracked tree
+            # has become a link or the indexed link now looks like a folder.
+            if link or entries.get(relative_dir.as_posix(), (None, None))[0] in {"120000", "160000"}:
+                parents[relative_dir] = parents[parent] = True
+                return True
+            nested = not reason and (
+                (original / ".git").exists() or (original / ".hg").exists()
+            )
+            if reason or nested:
+                target = destination / relative_dir
+                target.mkdir(parents=True, exist_ok=True)
+                if nested:
+                    (target / ".git").touch()
+                parents[relative_dir] = parents[parent] = True
+                return True
+            parents[relative_dir] = False
+        return False
+
     for relative in relatives:
         path = source / relative
-        rel = Path(relative)
         mode = entries.get(relative, (None, None))[0]
-        excluded_parent = False
-        for parent in reversed(rel.parents):
-            if parent == Path('.'):
-                continue
-            original = source / parent
-            reason = _pruned_directory_reason(parent, config.exclusion_policy)
-            if reason or original.is_symlink() or original.is_junction() or (original / '.git').exists() or (original / '.hg').exists():
-                (destination / parent).mkdir(parents=True, exist_ok=True)
-                if original.is_symlink() or original.is_junction():
-                    links[parent.as_posix()] = None
-                elif not reason and ((original / '.git').exists() or (original / '.hg').exists()):
-                    (destination / parent / '.git').touch()
-                excluded_parent = True
-                break
-        if excluded_parent:
-            continue
         try:
+            if excluded(Path(relative).parent):
+                continue
             info = path.lstat()
-        except FileNotFoundError:
-            # A tracked path already absent at selection is a worktree deletion.
+        except (FileNotFoundError, NotADirectoryError):
+            # POSIX reports ENOTDIR when a directory became a file. Windows
+            # reports a missing child. Both remove the tracked descendant.
             if relative in entries:
                 continue
             raise LocalSourceError(f"selected path {relative!r} disappeared before copying") from None
         except OSError as exc:
             raise LocalSourceError(f"selected path {relative!r} could not be inspected: {exc}") from exc
         target = destination / relative
-        native_link = stat.S_ISLNK(info.st_mode) or path.is_junction()
+        native_link = _is_link(info)
         if mode in {'120000', '160000'} or native_link:
+            try:
+                _check_parents(path, source)
+            except OSError as exc:
+                raise LocalSourceError(f"selected path {relative!r} changed: {exc}") from exc
             target.parent.mkdir(parents=True, exist_ok=True)
             if mode == '160000':
                 target.mkdir(exist_ok=True)
@@ -332,14 +573,17 @@ def _select_files(source: Path, destination: Path, relatives, entries, config):
                     except OSError:
                         link_target = None
                     links[relative] = link_target
-                    target.write_bytes((link_target or '').encode('utf-8'))
+                    target.write_bytes(os.fsencode(link_target or ''))
                 else:
-                    # This reads only the text representation, never its target.
-                    try:
-                        with path.open('rb') as handle:
-                            payload = handle.read(4097)
-                    except OSError:
-                        payload = b''
+                    # A checkout with core.symlinks=false stores the target
+                    # as text. Never open a replacement directory or FIFO.
+                    payload = b''
+                    if stat.S_ISREG(info.st_mode):
+                        try:
+                            with path.open('rb') as handle:
+                                payload = handle.read(4097)
+                        except OSError:
+                            pass
                     target.write_bytes(payload)
             continue
         if stat.S_ISREG(info.st_mode):
@@ -354,22 +598,31 @@ def _directory_files(source: Path, destination: Path, config) -> list[str]:
     from modules.inventory import _pruned_directory_reason
 
     paths = []
+    is_output = _run_output_filter(source, config)
     def onerror(exc):
         name = os.path.relpath(exc.filename or source, source)
         raise LocalSourceError(f"directory enumeration failed at {name!r}: {str(exc)[:300]}") from exc
     for root, dirs, files in os.walk(source, onerror=onerror, followlinks=False):
+        current = Path(root)
         for name in list(dirs):
-            path = Path(root) / name
+            path = current / name
             relative = path.relative_to(source)
+            if path == destination.parent or is_output(relative.as_posix()):
+                dirs.remove(name)
+                continue
+            reason = _pruned_directory_reason(relative, config.exclusion_policy)
             if path.is_symlink() or path.is_junction():
                 paths.append(relative.as_posix())
                 dirs.remove(name)
-            elif _pruned_directory_reason(relative, config.exclusion_policy) or (path / '.git').exists() or (path / '.hg').exists():
+            elif reason or (path / '.git').exists() or (path / '.hg').exists():
                 (destination / relative).mkdir(parents=True, exist_ok=True)
-                if not _pruned_directory_reason(relative, config.exclusion_policy):
+                if not reason:
                     (destination / relative / '.git').touch()
                 dirs.remove(name)
-        paths.extend((Path(root) / name).relative_to(source).as_posix() for name in files)
+        for name in files:
+            relative = (current / name).relative_to(source).as_posix()
+            if name != "latest_run.json" or not is_output(relative):
+                paths.append(relative)
     return paths
 
 
@@ -398,13 +651,21 @@ def acquire_local_repository(spec, config, mode="latest", progress=None):
     ) as snapshot:
         if progress:
             progress(f"local snapshot ready ({snapshot.source_mode.value})")
+        # Symbolic revisions stay in resolved_ref. Preserve abbreviations only
+        # when they are prefixes of the object Git actually resolved.
+        requested = (spec.revision or "").lower()
+        if not (
+            re.fullmatch(r"[a-f0-9]{4,64}", requested)
+            and (snapshot.analyzed_commit_sha or "").startswith(requested)
+        ):
+            requested = None
         record = AcquisitionRecord(
             # Nullable now: a local subject may have no origin at all. Identity
             # lives in `subject_key`, not here.
             repository_url=spec.url or None,
             repository_owner=spec.owner,
             repository_name=spec.repository_name,
-            requested_commit_sha=spec.revision,
+            requested_commit_sha=requested,
             analyzed_commit_sha=snapshot.analyzed_commit_sha or "",
             resolved_ref=snapshot.resolved_ref or "",
             default_branch=None,
@@ -435,17 +696,23 @@ def prepare_local_source(
     source = Path(path).resolve()
     from modules.config import AnalysisConfig
     config = config or AnalysisConfig.from_env()
-    mode = classify_local_source(source, revision=revision)
+    timeout = config.git_timeout_seconds
+    mode = classify_local_source(source, revision=revision, timeout=timeout)
+    if tracked_only and mode is not SourceMode.LOCAL_WORKTREE_SNAPSHOT:
+        raise LocalSourceError("--tracked-only requires a working tree without --revision")
 
-    holder = tempfile.TemporaryDirectory(prefix="metrolith_local_")
+    # Use the prepared workspace for large snapshots. Never create an
+    # analysis worktree inside the source being enumerated.
+    storage = config.temporary_directory
+    if storage is not None and (storage.is_relative_to(source) or not storage.is_dir()):
+        storage = None
+    holder = tempfile.TemporaryDirectory(prefix="metrolith_local_", dir=storage)
     try:
         snapshot_root = Path(holder.name) / "snapshot"
         snapshot_root.mkdir(parents=True, exist_ok=True)
 
         if mode is SourceMode.LOCAL_DIRECTORY_SNAPSHOT:
-            # No Git evidence exists by construction. Copy the tree wholesale;
-            # the ordinary Metrolith exclusion policy still applies during
-            # inventory, so this is not a claim that everything is measured.
+            # Preserve directory-pruning evidence without copying excluded trees.
             relatives = _directory_files(source, snapshot_root, config)
             selected, links = _select_files(source, snapshot_root, relatives, {}, config)
             _copy_selected(source, selected, snapshot_root)
@@ -458,9 +725,9 @@ def prepare_local_source(
             return
 
         if mode is SourceMode.LOCAL_GIT_REVISION:
-            sha, ref = _resolve_revision(source, str(revision))
-            entries = _git_entries(source, sha)
-            _materialize_revision(source, sha, snapshot_root)
+            sha, ref = _resolve_revision(source, str(revision), timeout=timeout)
+            entries = _git_entries(source, sha, timeout=timeout)
+            _materialize_revision(source, entries, snapshot_root, config)
             yield LocalSnapshot(
                 path=snapshot_root,
                 source_mode=mode,
@@ -472,14 +739,17 @@ def prepare_local_source(
             return
 
         # LOCAL_WORKTREE_SNAPSHOT
-        tracked, untracked, modified = _worktree_files(source)
-        relatives = list(tracked) if tracked_only else [*tracked, *untracked]
+        tracked, untracked, modified, head = _worktree_files(
+            source, tracked_only=tracked_only, timeout=timeout,
+        )
+        if untracked:
+            is_output = _run_output_filter(source, config)
+            untracked = [name for name in untracked if not is_output(name)]
+        relatives = [*tracked, *untracked]
         selected, links = _select_files(source, snapshot_root, relatives, tracked, config)
         _copy_selected(source, selected, snapshot_root)
 
-        head = _git(["rev-parse", "--verify", "HEAD"], source).stdout.strip() \
-            if tracked else None
-        included_untracked = 0 if tracked_only else len(untracked)
+        included_untracked = len(untracked)
         dirty = bool(modified) or included_untracked > 0
         yield LocalSnapshot(
             path=snapshot_root,
@@ -492,7 +762,7 @@ def prepare_local_source(
             resolved_ref="HEAD" if head else None,
             tracked_file_count=len(tracked),
             untracked_included_count=included_untracked,
-            modified_tracked_count=len(modified),
+            modified_tracked_count=modified,
             ignored_excluded=True,
             git_entries=tracked,
             native_links=links,

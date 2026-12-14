@@ -13,18 +13,16 @@ fine".
 
 from __future__ import annotations
 
-import os
-
 import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
+from validation.differential.reference import environment
+from validation.differential.reference.complexity_drivers import GO, PYREF
+
 REPOSITORY = Path(__file__).resolve().parent.parent
-REFERENCE_ROOT = Path(os.environ.get("ARCHLENS_DIFFVAL_REFS", ".metrolith-reference"))
-PYREF = REFERENCE_ROOT / "pyref/Scripts/python.exe"
-GO = REFERENCE_ROOT / "go/bin/go.exe"
 PY_ADAPTER = REPOSITORY / "validation/differential/reference/python/reference_complexity.py"
 GO_ADAPTER = REPOSITORY / "validation/differential/reference/gosrc/reference_complexity.go"
 CORPUS = REPOSITORY / "validation/differential/corpus/complexity"
@@ -44,14 +42,6 @@ METRICS = (
 )
 
 
-def python_available() -> bool:
-    return PYREF.is_file() and PY_ADAPTER.is_file()
-
-
-def go_available() -> bool:
-    return GO.is_file() and GO_ADAPTER.is_file()
-
-
 def run_python_adapter(source: str) -> list[dict]:
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "sample.py"
@@ -63,39 +53,16 @@ def run_python_adapter(source: str) -> list[dict]:
     return json.loads(completed.stdout)["files"][0]["callables"]
 
 
-_GO_BINARY: Path | None = None
-
-
-def go_binary() -> Path:
-    """Build once per session; `go run` would treat an argument .go as source."""
-    global _GO_BINARY
-    if _GO_BINARY is None:
-        target = Path(tempfile.mkdtemp()) / "reference_complexity.exe"
-        subprocess.run(
-            [str(GO), "build", "-o", str(target), str(GO_ADAPTER)],
-            capture_output=True, text=True, check=True, cwd=REPOSITORY,
-        )
-        _GO_BINARY = target
-    return _GO_BINARY
-
-
-def run_go_adapter(source: str) -> list[dict]:
-    with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory) / "sample.go"
-        path.write_text(source, encoding="utf-8", newline="")
-        completed = subprocess.run(
-            [str(go_binary()), str(path)],
-            capture_output=True, text=True, check=True,
-        )
-    return json.loads(completed.stdout)["files"][0]["callables"]
-
-
 def by_name(records: list[dict]) -> dict[str, dict]:
     return {record["name"]: record for record in records}
 
 
-@unittest.skipUnless(python_available(), "reference Python environment not provisioned")
 class PythonAdapterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not environment.python_package_available("parso"):
+            raise unittest.SkipTest("Parso is not installed in the reference interpreter")
+
     def test_adapter_reports_its_own_version(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "s.py"
@@ -299,10 +266,29 @@ class PythonAdapterTests(unittest.TestCase):
                     )
 
 
-@unittest.skipUnless(go_available(), "reference Go toolchain not provisioned")
+@unittest.skipUnless(GO.is_file(), "reference Go toolchain not provisioned")
 class GoAdapterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.binary = root / ("reference_complexity" + GO.suffix)
+        subprocess.run(
+            [str(GO), "build", "-o", str(cls.binary), str(GO_ADAPTER)],
+            capture_output=True, text=True, check=True, cwd=REPOSITORY,
+        )
+
+    def _run_adapter(self, source: str) -> list[dict]:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.go"
+            path.write_text(source, encoding="utf-8", newline="")
+            completed = subprocess.run(
+                [str(self.binary), str(path)],
+                capture_output=True, text=True, check=True,
+            )
+        return json.loads(completed.stdout)["files"][0]["callables"]
+
     def test_func_literal_is_excluded_and_contributes_nothing(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "func Host(xs []int) int {\n"
             "\tf := func(v int) int {\n"
@@ -326,7 +312,7 @@ class GoAdapterTests(unittest.TestCase):
         self.assertEqual(record["max_nesting_depth"], 1)
 
     def test_grouped_and_unnamed_parameters(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "func Grouped(a, b int, c string) int { return a }\n"
             "func Unnamed(int, string) int { return 0 }\n"
@@ -337,7 +323,7 @@ class GoAdapterTests(unittest.TestCase):
         self.assertEqual(records["Variadic"]["formal_parameter_count"], 2)
 
     def test_receiver_is_excluded_from_the_parameter_count(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "type S struct{}\n"
             "func (s *S) M(a int) int { return a }\n"
@@ -347,7 +333,7 @@ class GoAdapterTests(unittest.TestCase):
         self.assertEqual(records["M"]["qualified_name"], "S.M")
 
     def test_select_default_arm_adds_nothing(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "func Sel(ch chan int) int {\n"
             "\tselect {\n"
@@ -363,7 +349,7 @@ class GoAdapterTests(unittest.TestCase):
         self.assertEqual(record["max_nesting_depth"], 2)
 
     def test_type_switch_cases_count_and_default_does_not(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "func TS(v interface{}) string {\n"
             "\tswitch v.(type) {\n"
@@ -379,7 +365,7 @@ class GoAdapterTests(unittest.TestCase):
         self.assertEqual(records["TS"]["decision_point_count"], 2)
 
     def test_a_multi_value_case_is_one_arm(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "func Sw(c int) int {\n"
             "\tswitch c {\n"
@@ -394,7 +380,7 @@ class GoAdapterTests(unittest.TestCase):
         self.assertEqual(records["Sw"]["decision_point_count"], 2)
 
     def test_else_if_chain_measures_flat(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "func Chain(v int) int {\n"
             "\tif v < 0 {\n"
@@ -411,7 +397,7 @@ class GoAdapterTests(unittest.TestCase):
         self.assertEqual(record["max_nesting_depth"], 1)
 
     def test_bare_block_opens_no_nesting(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "func Bare(a int) int {\n"
             "\t{\n"
@@ -423,7 +409,7 @@ class GoAdapterTests(unittest.TestCase):
         self.assertEqual(records["Bare"]["max_nesting_depth"], 0)
 
     def test_max_condition_differs_from_the_total(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "func F(a, b, c bool) bool {\n"
             "\tif a && b {\n"
@@ -437,7 +423,7 @@ class GoAdapterTests(unittest.TestCase):
         self.assertEqual(record["max_condition_operator_count"], 1)
 
     def test_cyclomatic_identity_holds(self):
-        for record in run_go_adapter(
+        for record in self._run_adapter(
             "package p\n"
             "func F(xs []int, a bool) int {\n"
             "\tfor _, x := range xs {\n"
@@ -454,7 +440,7 @@ class GoAdapterTests(unittest.TestCase):
             )
 
     def test_bodyless_declaration_is_excluded(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "func Stub(a int) int\n"
             "func Real(a int) int { return a }\n"
@@ -463,7 +449,7 @@ class GoAdapterTests(unittest.TestCase):
         self.assertIn("Real", records)
 
     def test_comment_lines_are_not_code(self):
-        records = by_name(run_go_adapter(
+        records = by_name(self._run_adapter(
             "package p\n"
             "func F(a int) int {\n"
             "\t// a comment\n"
@@ -479,7 +465,7 @@ class GoAdapterTests(unittest.TestCase):
             (CORPUS / "go/expectations.json").read_text(encoding="utf-8")
         )
         records = by_name(
-            run_go_adapter((CORPUS / "go/constructs.go").read_text(encoding="utf-8"))
+            self._run_adapter((CORPUS / "go/constructs.go").read_text(encoding="utf-8"))
         )
         self.assertEqual(len(records), expectations["file_level"]["callable_count"])
         for entry in expectations["callables"]:

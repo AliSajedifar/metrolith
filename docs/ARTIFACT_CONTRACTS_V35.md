@@ -5,13 +5,22 @@
 **Exclusion Policy:** 1.5.0 ·
 **Qualification Artifact / Registry Schema:** 1.0.0
 
-These version labels record the original 3.5.1 reference context. In Metrolith
-4.0.0, the current Artifact Schema is **1.12.0**; Inventory 1.7.0, Metric 3.0.0,
+These version labels record the original 3.5.1 reference context. Metrolith
+4.0.x writes Artifact Schema **1.12.0**. Inventory 1.7.0, Metric 3.0.0,
 Complexity 2.0.0 and Exclusion Policy 1.5.0 retain their definitions. The
 measurement document `analysis.json` retains its own 1.10 schema. Resolve each
 artifact using its declared version and the [schema store](../validation/artifact_io/schema_store.py),
 or `metrolith schema list`; the historical heading is not a schema selector.
 See the [current component reference](USAGE.md#command-and-component-reference).
+
+Metrolith 4.1.0 writes **Artifact Schema 1.13.0** with
+**Inventory Schema 1.8.0**. It updates three tabular contracts for Git
+revision identifiers. The measurement definitions retain their existing
+schemas. A 1.12 reader that
+does not recognize 1.13 will require an upgrade to read these new Runs.
+See the [current derived formats](REPRODUCIBILITY.md#derived-output-versions)
+and [re-execution rules](REPRODUCIBILITY.md#re-executing-a-pinned-selection).
+The CLI reference below gives the historical 3.5.1 behavior.
 
 ---
 
@@ -239,12 +248,63 @@ byte reproducibility, which an unacquired repository cannot support. Retry rows
 fall back to the **requested** SHA, because a failed acquisition is exactly what
 a retry file exists to serve.
 
-Source input identity is stored as a **file name plus SHA-256**, never an
-absolute path: a run directory is meant to be movable between machines.
+Source input identity is stored as a **file name plus SHA-256**. The
+development reader hashes the bytes it parses, including a UTF-8 BOM and
+the original line endings. Physical line numbers identify the start of
+each record, including quoted multiline CSV records. Distinct input paths
+with the same basename receive portable suffixes such as `input.csv#1`
+and `input.csv#2` in digest order. Each local subject retains its outcome
+without requiring a network locator.
 
 ---
 
 ## 6. Contribution ledger
+
+### Reading current CSV tables
+
+Inventory 1.8 allows `detected_language: null` only outside metric scope.
+For example, `--full-inventory` includes documentation and other files
+with no recognized programming language. An unavailable `size_bytes` is
+valid only for skipped links, submodules and failed reads. A zero-byte
+file still has a measured size of zero. Artifact 1.12 and earlier retain
+their own inventory schemas when running `validate --schema-only`.
+
+In Metrolith 4.1.0, file contributions, normalized inputs and
+retry inputs use row contract 1.13.0. Local Git object IDs may contain
+40 or 64 lowercase hexadecimal digits. A requested ID may be abbreviated.
+The expression `HEAD~1` stays in `acquisition.resolved_ref` and leaves
+`requested_sha` empty. A retry of a failed remote acquisition can retain
+the requested 7–40 digit hexadecimal prefix. A prefix alone is insufficient
+for an immutable replay. Artifact 1.12 keeps its 1.9, 1.7 and 1.5 row
+contracts respectively.
+
+Callable evidence uses 1.10.0,
+including the cognitive measurement fields. Both writers partition by
+subject key. A local subject can have an empty URL. Join on `subject_key`
+or derive it from a historical locator with `modules.subject.subject_key_of`.
+
+The development reader admits the declared paths, checks the partition
+list for duplicates and compares the sum of row counts with the container
+total. It checks each partition's actual count and optional SHA-256 when
+the iterator reaches the end. Exhaust the iterator to verify every row.
+Historical single CSVs without a descriptor remain readable.
+
+Inventories and repository documents use the same filename derivation.
+If sanitized names collide, including case-only differences, an
+`artifact_name_index` on each affected result selects a suffix such as
+`~1`. Indices are assigned in subject-key order before concurrent work
+starts. Other names stay unchanged. Use
+`validation.artifact_io.names.artifact_slug` to locate these artifacts.
+
+CSV and JSON Lines readers consume strict UTF-8 incrementally. Byte bounds
+apply to the particular artifact, including growth after opening. CSV
+preserves quoted line endings. JSON Lines uses physical record separators
+so Unicode characters such as U+2028 inside a string remain data. Memory
+still depends on the largest record and on any rows the caller retains.
+JSON validation loads a whole document such as `analysis.json`. The
+`--schema-only` check releases the document before reading the next one.
+
+### Measurement contract
 
 One row per inventory record with `included_in_metrics == true`. A file whose
 detected language is outside the supported set stays present with
@@ -266,10 +326,20 @@ two cannot drift.
 | Components sum exactly | `exact` |
 | Components do not sum | `residual` with the exact difference |
 | Aggregate status Failed **and** value null | **`not_evaluable`** |
-| Any component null | `not_evaluable` |
+| Aggregate or required sum unavailable | `not_evaluable` |
+| Individual file has no recorded value | Sum the available values for that dimension and record the omission |
 
-The null-on-failed rule matters most. An unavailable measurement read as zero
-would manufacture agreement that does not exist.
+On a partial Run, a file with LOC and no entity counts contributes its
+measured LOC. Missing entity counts affect only entity reconciliation.
+The full validator also compares recorded core totals by language and
+subject, checks file identity against the inventory, and reconciles each
+file's measured callable count with its callable rows.
+
+Full `metrolith validate` also reconciles typed ledger cells with the
+recorded file and callable observations in `analysis.json`. A missing,
+duplicate, unexpected or altered observation can fail validation even if
+the aggregate and total row count still agree. The `--schema-only` option
+checks document structure without making this reconciliation claim.
 
 ---
 
@@ -323,7 +393,9 @@ source-text scan would miss.
 
 Per-repository durations may overlap under concurrency and are **never** summed
 into a run wall time. Log-derived duration is diagnostic, not the normative
-clock.
+clock. Development Runs include a `subject_key` on repository lifecycle
+events. A historical URL alone can identify an interval only if it maps
+to one subject. An ambiguous interval provides no duration evidence.
 
 **Timing fields and performance profiles are excluded from the semantic payload
 and from Frozen/Offline measurement equality.** Performance thresholds are

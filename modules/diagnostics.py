@@ -27,8 +27,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
+from modules.subject import subject_key_of
 from modules.vocabularies import (
     KNOWN_ANALYSIS_STATUSES,
     KNOWN_GIT_MODE_STATES,
@@ -116,7 +117,7 @@ class DiagnosticEvidence:
 class RepositoryDiagnostic:
     """Recorded diagnostic facts for one repository. Every field is copied."""
 
-    repository_url: str
+    repository_url: str | None
     analysis_status: str | None
     core_metric_status: str | None
     metric_statuses: Mapping[str, str | None]
@@ -142,10 +143,12 @@ class RepositoryDiagnostic:
     #: a different fact from `failed` and from a measured zero.
     cognitive_state: str = "absent"
     cognitive_metric_name: str = "Metrolith Cognitive Complexity"
+    subject_key: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "repository_url": self.repository_url,
+            "subject_key": self.subject_key,
             "recorded_status": self.analysis_status,
             "core_metric_status": self.core_metric_status,
             "metric_statuses": dict(self.metric_statuses),
@@ -184,7 +187,8 @@ class RunDiagnosticProjection:
 
     def repository(self, canonical_url: str) -> RepositoryDiagnostic | None:
         return next(
-            (item for item in self.repositories if item.repository_url == canonical_url),
+            (item for item in self.repositories
+             if canonical_url in (item.repository_url, item.subject_key)),
             None,
         )
 
@@ -311,7 +315,8 @@ def project_repository(
     complexity_state = complexity_view.state_of(result)
 
     return RepositoryDiagnostic(
-        repository_url=str(result.get("repository_url") or ""),
+        repository_url=result.get("repository_url") or None,
+        subject_key=subject_key_of(result),
         analysis_status=status,
         core_metric_status=result.get("core_metric_status"),
         metric_statuses={name: aggregate.get(name) for name in METRIC_STATUS_FIELDS},

@@ -2,14 +2,18 @@
 
 ## First successful analysis
 
-Follow the [PyPI quickstart](../README.md#quickstart-from-pypi): no source checkout,
-lockfile or build tools are needed. Use a fresh virtual environment and keep it
-outside the source you analyze. CPython `>=3.13,<3.14` is required; 3.13.9 is
-verified on Windows and non-root Ubuntu. Git must be on PATH even for non-Git
-directory snapshots. Installation downloads dependencies; the installed local
-tutorial needs no network afterward.
+Follow the [4.1.0 installation steps](../README.md#run-the-410-examples) for
+all commands on this page. The [PyPI quickstart](../README.md#quickstart-from-pypi)
+installs the current public version. Check `metrolith --version` before you begin.
+Use CPython `>=3.13,<3.14` (3.13.9 verified on Windows and non-root Ubuntu)
+in a fresh environment outside the source. Metrolith 4.0.x needs Git on PATH
+for all analysis. Metrolith 4.1.0 can analyze a plain
+directory and run the local tutorial without Git. Installation downloads
+dependencies. The installed local tutorial needs no network afterward.
 
 1. Run `metrolith doctor --format text`, then `metrolith example run --local`.
+   In 4.1.0, `doctor` reports a missing Git installation as an optional capability.
+   Worktrees, committed revisions, history and remote acquisition still need Git.
 2. Open `summary.md` in the printed Run directory. The tiny Python/JavaScript
    sample records 22 code lines, 2 source files, 0 classes/structs and 4
    methods/functions. Inspect each metric's status as well as its value.
@@ -38,8 +42,10 @@ and on GitHub. No global Twine or global PowerShell policy change is required.
 ## Command-specific refusal
 
 `analyze` and `run`: exit 0 means completed (possibly partial), 1 analysis failure,
-2 invalid source/usage, and **4 environment preflight refusal**, including missing
-Git. `example run` retains its wrapper contract: 0 completed (possibly partial),
+2 invalid source/usage, and **4 environment preflight refusal**. Missing Git
+blocks acquisition modes that require it. `doctor` checks readiness for remote
+acquisition too, so it may flag Git even when a directory snapshot can run.
+`example run` retains its wrapper contract of 0 completed (possibly partial),
 **1 failure including preflight refusal**, and 2 invalid command-line usage.
 Preflight refusal prints the reason without a traceback or a successful Run
 summary. No acquisition begins on a global preflight refusal. Policy `check`
@@ -62,19 +68,78 @@ directory snapshot. A Git working snapshot includes tracked and non-ignored
 untracked files; `--tracked-only` restricts that snapshot to tracked paths.
 These modes capture current working bytes. Their recorded HEAD is context,
 not proof that dirty files equal committed bytes. `--revision` resolves and
-materializes an exact committed revision in controlled storage. Git sources
-are not checked out or reset in place.
+materializes an exact committed revision in controlled storage. Metrolith
+leaves the source checkout and index in place.
+
+Use `--tracked-only` with a working tree.
+Combining it with `--revision` is a usage error. A bare repository requires
+`--revision`. A Git marker in a parent directory also counts, so running in
+a repository subdirectory with Git unavailable cannot silently change the
+selected population to every file on disk.
+
+If you replace a directory with a file or a link before staging the change,
+the old children count as deleted. The default worktree selection includes
+ordinary, non-ignored replacements. `--tracked-only` omits new paths.
+Indexed symbolic links and submodules remain excluded even if represented
+by ordinary files or directories on disk.
+
+For committed local sources Metrolith enumerates the Git tree and verifies
+the selected blobs. Local analysis, validation and duplication accept both
+SHA-1 and SHA-256 Git object IDs. Policy-pruned directories keep a boundary in the
+inventory without copying all excluded blobs to temporary storage.
+Git link-target existence can still be checked against the complete tree.
+Archive attributes such as `export-ignore` and `export-subst` do not drop
+or rewrite analyzed files. Normal language selection and exclusions still
+apply. The [scope hash](ANALYSIS_SCOPE_HASH_V2.md) describes the resulting
+selection. Remeasure older archive-based results if these attributes changed
+what would have been included.
 
 `--subject-key` declares a shared logical identity when a local clone and a
-remote source represent the same subject. `--expected-language` records an
-optional language expectation. `--architecture-type` is supplied metadata,
-not an inferred classification.
+remote source represent the same subject. For a recognized Git origin,
+Metrolith removes HTTP user information, query parameters and fragments
+before recording the locator. See [local identity and comparisons](REPRODUCIBILITY.md#comparing-runs)
+when reusing older results. `--expected-language` records an optional
+language expectation. Both `Python` and `python` select the same language.
+`--architecture-type` is supplied metadata.
 
 `--workspace` chooses the invocation workspace. Its default is `METROLITH_HOME`
 or the current directory. Outputs go under `metrolith-output/runs/`; caches
 and temporary worktrees go under `.metrolith/`. `--output-root`, `--cache-root`
 and `--temp-dir` override those locations. Keep generated outputs separate
 from source and retained authoritative inputs.
+
+A local snapshot uses the prepared temporary
+directory if it is outside the source. Otherwise it uses system temporary
+storage. When the source contains an output root, Metrolith recognizes Run
+directories by their generated names and matching `run_status.json` markers.
+It omits those Runs and their matching `latest_run.json` pointer from plain
+and untracked input. This applies to the configured output root and to
+`metrolith-output` at the source root. Sibling files, Git-tracked paths
+and exact revision trees retain their usual selection rules. Git itself
+can still list those generated files as untracked.
+
+### Control file size, Git timeouts and inventory detail
+
+The following commands
+use a 10 MiB source limit and write their outputs outside the project.
+
+```console
+metrolith analyze . --workspace "../metrolith-results" --expected-language Python --full-inventory --max-source-file-size 10485760 --git-timeout 600
+metrolith duplication . --max-source-file-size 10485760 --format json --output "../metrolith-results/duplication.json"
+```
+
+| Option | Environment default | Effect |
+|---|---|---|
+| `--max-source-file-size BYTES` | `METROLITH_MAX_SOURCE_FILE_SIZE`, 5242880 | Sets the largest source file eligible for parsing. Inspect coverage for oversized files. |
+| `--git-timeout SECONDS` | `METROLITH_GIT_TIMEOUT`, 900 | Sets the timeout for individual Git acquisition commands. Remote acquisition can also have an overall deadline. |
+| `--full-inventory` or `--no-full-inventory` | `METROLITH_FULL_INVENTORY`, false | Includes or omits additional non-source records in metrics mode. `run all` always records the full inventory. |
+
+Use positive whole numbers for sizes and times. Explicit options override
+environment defaults. Both `analyze` and `run` accept all three settings.
+`duplication`, `changed`, `diff` and the four research commands accept the
+size and timeout options for new measurements. `changed` accepts the
+workspace locations described above. A saved study fixes the measurements
+available for offline review. Omit live measurement options when replaying it.
 
 ## Scope and measurement states
 
@@ -92,7 +157,7 @@ separate from Run integrity: a valid completed Run can fail your threshold.
 
 ## Optional investigations
 
-These three recipes were tested with production-PyPI **4.0.0** on Windows
+Recipes A through C were tested with production-PyPI **4.0.0** on Windows
 PowerShell and non-root Ubuntu, both with CPython 3.13.9. Use the configured
 environment from the quickstart (`python` and `metrolith` on PATH), Git, and a
 fresh empty working directory outside your own repository. Stop on failed setup
@@ -235,6 +300,83 @@ history limits. See the [history semantics](../modules/hotspots.py),
 [output contracts](REPRODUCIBILITY.md#standalone-output-contracts) and
 [Dossier admission](#author-and-evaluate-policy).
 
+### D. Follow function complexity
+
+Use Metrolith 4.1.0 against the same disposable repository from above.
+
+```console
+metrolith evolution "recipe-source" --base HEAD~1 --head HEAD --show-unchanged --workspace "evolution-results"
+metrolith evolution "recipe-source" --base HEAD~1 --head HEAD --history --format json --output "evolution.json" --workspace "evolution-results"
+```
+
+The first command compares the endpoints. Look for an unchanged `total` in
+`first.py` and a head-only `twice`. The unchanged `second.py` is outside this
+comparison. Add `--all-files` to include untouched files such as `second.py`.
+A head-only measurement has no baseline or delta. For a longer
+range, `--history` compares consecutive first-parent commits and records
+intermediate peaks. Add `--function total` to focus a human review. To open a
+searchable, offline report without running another analysis, use
+
+```console
+metrolith evolution --from-json evolution.json --format html --output evolution.html
+metrolith evolution --from-json evolution.json --format csv --output observations.csv
+```
+
+The [function evolution guide](FUNCTION_EVOLUTION.md) describes the matching
+strategies, file accounting, CLI exit codes and versioned JSON. Each distinct
+revision produces a canonical Run. Choose a workspace outside the repository.
+
+## Compare review decisions across metrics
+
+Use [Metrolith 4.1.0](../README.md#run-the-410-examples).
+Rank the same functions by several metrics, or reopen the Git evidence from
+the previous section to compare both scores and changes.
+
+```console
+metrolith sensitivity recipe-source --metrics cc,cognitive,nesting --top-k 3,5,10 --workspace sensitivity-results
+metrolith sensitivity --from-json evolution.json --format json --output study.json
+metrolith sensitivity --from-json study.json --format html --output priorities.html
+metrolith sensitivity --from-json study.json --by-language --format summary-csv --output decisions.csv
+```
+
+The [metric sensitivity guide](METRIC_SENSITIVITY.md) also covers `--run DIR`,
+exact revisions, user-supplied thresholds, how to handle ties and the limits
+of each comparison. Offline replay verifies the stored evidence before reranking.
+
+## Backtest rankings under review budgets
+
+Use [Metrolith 4.1.0](../README.md#run-the-410-examples).
+The following example needs at least 20 first-parent transitions in a local
+Git repository. It ranks functions using the preceding ten transitions and
+counts subsequent body edits over the next ten.
+
+```console
+metrolith backtest recipe-source --lookback 10 --horizon 10 --budgets 5,20% --format json --output backtest.json
+metrolith backtest --from-json backtest.json --format html --output review.html
+metrolith backtest --from-json backtest.json --format pairs-csv --output comparisons.csv
+```
+
+The [temporal backtesting guide](TEMPORAL_BACKTESTING.md) includes a
+local example, the cost formulas and a protocol for comparing rankings
+when some functions disappear before the end of follow-up.
+
+## Trace complexity through an extraction or inline operation
+
+Use Metrolith 4.1.0 with a local repository and precomputed Python
+events. This example creates both inputs in a new directory.
+
+```console
+python -m examples.lineage_demo shop-study
+metrolith lineage shop-study/shop --base HEAD~6 --events shop-study/events.json --horizon 2 --budgets 1,3,50% --format json --output lineage.json
+metrolith lineage --from-json lineage.json --format html --output lineage.html
+metrolith lineage --from-json lineage.json --format sites-csv --output sites.csv
+```
+
+The [Lineage guide](COMPLEXITY_REDISTRIBUTION.md) explains the reviewed event
+schema, RefactoringMiner adapters, exact tie probabilities, full-group review
+charges and the distinction between absent and uncertain evidence. Use
+`--history-json` with a matching local repository to bind an older historical
+study to its Python syntax. Complete Lineage JSON supports offline replay.
 
 ## Author and evaluate Policy
 
@@ -290,13 +432,15 @@ The installed rules example is available via `importlib.resources.files('example
 ## History and exports
 
 The [history recipe](#c-add-history-context) supplies the source mapping for
-Hotspots; [revision comparison](#b-compare-two-revisions) supplies Changed Code's
-explicit base/head inputs. Offline execution requires the selected Git objects
-already present; no recent-N History mode is provided.
+Hotspots. [Revision comparison](#b-compare-two-revisions) supplies Changed Code's
+explicit base/head inputs. [Function evolution](FUNCTION_EVOLUTION.md) accepts
+the same two revisions and can also follow their first-parent chain. Offline
+execution requires the selected Git objects already present.
 
 The engine produces JSON/CSV Run evidence, Markdown summaries/fact sheets,
 static HTML reports, explain text/JSON, standalone Duplication/Hotspot/
-Changed-Code outputs, Dossier Markdown/JSON and Check JSON/SARIF. It supplies
+Changed-Code, function evolution, metric sensitivity, backtest and lineage outputs, Dossier
+Markdown/JSON and Check JSON/SARIF. It supplies
 no hosted service or runtime interactive Explorer.
 
 Use fresh export paths. Where offered, `--overwrite` replaces an eligible
@@ -328,13 +472,22 @@ identifiers. Renaming them would require a versioned compatibility migration.
 
 | Component | Version |
 |---|---:|
-| Metrolith | 4.0.0 |
+| Metrolith | 4.1.0 |
 | Metric Contract | 3.0.0 |
 | Complexity Contract | 2.0.0 |
 | Exclusion Policy | 1.5.0 |
-| Inventory Schema | 1.7.0 |
-| Artifact Schema | 1.12.0 |
+| Inventory Schema | 1.8.0 |
+| Artifact Schema | 1.13.0 |
 | Check Result | 1.4.0 |
+| [Explain, comparison, reproduction and performance](REPRODUCIBILITY.md#comparing-runs) | 1.4.0, 1.1.0, 1.2.0 and 1.1.0 respectively |
+| Function evolution format and matching contract | 1.0.0 each |
+| Metric sensitivity format and comparison contract | 1.0.0 each |
+| Temporal backtest format and evaluation contract | 1.0.0 each |
+| Lineage format, redistribution contract and reviewed event format | 1.0.0 each |
+
+A Run from Metrolith 4.0.x uses Inventory Schema 1.7.0 and Artifact Schema
+1.12.0. The current reader accepts those earlier formats. Keep each Run's
+original version fields when archiving or comparing evidence.
 
 ## Commands
 
@@ -349,12 +502,16 @@ Use `metrolith COMMAND --help` for exact arguments and exit codes.
 | `metrolith duplication` | Measure lexical or structural duplication. |
 | `metrolith hotspots` | Join Run complexity with available Git history. |
 | `metrolith changed` | Review changes between explicit Git revisions. |
+| `metrolith evolution` | Trace function complexity between commits or along first-parent history. |
+| `metrolith sensitivity` | Compare rankings, increases and threshold decisions for the same functions. |
+| `metrolith backtest` | Compare rankings against later function edits under fixed review budgets. |
+| `metrolith lineage` | Trace decision sites, review costs and edits across Python extractions and inlines. |
 | `metrolith policy` | List metrics; author, validate or evaluate Policy. |
 | `metrolith check` | Evaluate Policy and optional Ratchet evidence. |
 | `metrolith baseline` | Capture a baseline and its source-Run sidecar. |
 | `metrolith trust` | Create provenance receipts using declared authority. |
 | `metrolith validate` | Validate a Run's structure or semantics. |
-| `metrolith compare` | Compare existing Run evidence. |
+| `metrolith compare` | [Compare recorded measurements](REPRODUCIBILITY.md#comparing-runs) or explain aggregate differences. |
 | `metrolith diff` | Compare source revisions or existing Runs. |
 | `metrolith reproduce` | Inspect or execute a declared reproduction plan. |
 | `metrolith dossier` | Compose a derived Markdown/JSON review document. |

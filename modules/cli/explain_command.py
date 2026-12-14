@@ -18,6 +18,7 @@ import sys
 from typing import Any
 
 from modules.diagnostics import ExplanationCompleteness, project_run
+from modules.subject import subject_key_of
 
 EXIT_OK = 0
 EXIT_DIFFERENCES = 1
@@ -36,7 +37,8 @@ EXIT_INVALID_ARTIFACTS = 3
 # 1.3.0 adds `cognitive_state` and `cognitive_metric_name` on every entry, and
 # the `cognitive_complexity` evaluable dimension. `additionalProperties: false`
 # again makes a new field a new version; 1.2 is retained byte-for-byte.
-EXPLANATION_FORMAT_VERSION = "1.3.0"
+# 1.4.0 identifies local subjects and describes populated attention groups.
+EXPLANATION_FORMAT_VERSION = "1.4.0"
 
 GROUP_INVALID_ARTIFACTS = "invalid-artifacts"
 GROUP_UNAVAILABLE = "unavailable-measurements"
@@ -89,7 +91,7 @@ def add_parser(subparsers) -> None:
     explain.add_argument("run_directory", type=Path)
     explain.add_argument(
         "--repo", dest="repository",
-        help="Restrict output to one repository, matched on canonical URL",
+        help="Restrict output to a subject key or source URL",
     )
     explain.add_argument("--format", choices=("text", "json"), default="text")
     explain.add_argument(
@@ -108,20 +110,21 @@ def handle(args) -> int:
 
     try:
         view = open_run(args.run_directory)
+        view.benchmark_qualification
+        projection = project_run(view)
     except ArtifactStructureError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return EXIT_INVALID_ARTIFACTS
 
-    projection = project_run(view)
     payload = build_explanation(
         projection,
         repository=getattr(args, "repository", None),
         only=getattr(args, "only", "all"),
     )
 
-    if payload.get("repository_filter_unmatched"):
+    if payload.get("repository_filter_unmatched") and not view.structural_errors:
         print(
-            f"[ERROR] no repository matches canonical URL "
+            f"[ERROR] no repository matches subject key or URL "
             f"{payload['repository_filter']!r} in this run",
             file=sys.stderr,
         )
@@ -132,22 +135,17 @@ def handle(args) -> int:
     else:
         from modules.presentation import source_failure
         for result in view.repositories:
+            selector = getattr(args, "repository", None)
+            if selector and selector not in (subject_key_of(result), result.get("repository_url")):
+                continue
             cause = source_failure(result)
             if cause:
                 print(sanitize_terminal(cause))
         print(render_text(payload))
-        # Rendered on the TEXT surface only, and read straight from the
-        # qualification authority rather than folded into `payload`.
-        # `explain_output` is `additionalProperties: false`, so adding these
-        # fields to the JSON document would require a new format version --
-        # which the R0 plan's schema inventory does not authorize. Displaying
-        # them here satisfies the requirement to show all three dimensions
-        # without silently changing a versioned output contract.
-        rendered = render_qualification(view, repository=getattr(args, "repository", None))
-        if rendered:
-            print(rendered)
+        if not view.structural_errors:
+            print(render_qualification(view, repository=getattr(args, "repository", None)))
 
-    if projection.lifecycle in INVALID_ARTIFACT_LIFECYCLES:
+    if view.structural_errors or projection.lifecycle in INVALID_ARTIFACT_LIFECYCLES:
         return EXIT_INVALID_ARTIFACTS
     return EXIT_OK
 
@@ -201,9 +199,9 @@ def build_explanation(
     """Build the explain payload. Deterministic for a given projection."""
     selected = projection.repositories
     unmatched = False
-    if repository:
+    if repository is not None:
         selected = tuple(
-            item for item in selected if item.repository_url == repository
+            item for item in selected if repository in (item.repository_url, subject_key_of(item))
         )
         unmatched = not selected
 
@@ -215,7 +213,7 @@ def build_explanation(
         grouped[group].append(_entry(diagnostic))
 
     for entries in grouped.values():
-        entries.sort(key=lambda item: item["repository_url"])
+        entries.sort(key=lambda item: (item["repository_url"] or "", item["subject_key"]))
 
     wanted = GROUP_ORDER if only == "all" else (only,)
     groups = [
@@ -270,6 +268,7 @@ def _entry(diagnostic) -> dict[str, Any]:
         item["evidence_scope"], item["category"], item["relative_path"] or ""
     ))
     return {
+        "subject_key": subject_key_of(diagnostic),
         "repository_url": diagnostic.repository_url,
         "recorded_status": diagnostic.analysis_status,
         "metric_statuses": dict(diagnostic.metric_statuses),
@@ -287,6 +286,8 @@ def _entry(diagnostic) -> dict[str, Any]:
         "complexity_state": diagnostic.complexity_state,
         "complexity_contract_version": diagnostic.complexity_contract_version,
         "complexity_unavailable_reason": diagnostic.complexity_unavailable_reason,
+        "cognitive_state": diagnostic.cognitive_state,
+        "cognitive_metric_name": diagnostic.cognitive_metric_name,
         "evidence_count": len(evidence),
         "evidence": evidence,
     }
@@ -346,9 +347,13 @@ def render_qualification(view, *, repository: str | None = None) -> str:
 
     lines.append("")
     lines.append("Per-repository qualification:")
+    selected = None if repository is None else {
+        subject_key_of(row) for row in view.repositories
+        if repository in (subject_key_of(row), row.get("repository_url"))
+    }
     for record in artifact.get("records") or ():
         subject = subject_of(record.get("binding") or {})
-        if repository and repository not in {subject, str(record.get("binding", {}).get("subject_key"))}:
+        if selected is not None and subject not in selected:
             continue
         lines.append(f"  {sanitize_terminal(subject)}")
         lines.append(
@@ -447,7 +452,11 @@ def render_text(payload: dict[str, Any]) -> str:
         lines.append("")
         lines.append(f"[{group['group']}] {len(entries)} repository/repositories")
         for entry in entries:
-            lines.append(f"  {sanitize_terminal(entry['repository_url'])}")
+            lines.append(f"  {sanitize_terminal(entry['subject_key'])}")
+            if entry["repository_url"]:
+                lines.append(f"    source: {sanitize_terminal(entry['repository_url'])}")
+            if entry["cognitive_state"] not in {"absent", "complete"}:
+                lines.append(f"    {entry['cognitive_metric_name']}: {entry['cognitive_state']}")
             lines.append(f"    recorded status: {entry['recorded_status']}")
             if entry["expected_language_family_status"] is not None:
                 lines.append(

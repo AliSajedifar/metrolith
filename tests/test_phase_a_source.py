@@ -66,15 +66,18 @@ class PreparationTests(LocalFixture):
         self.assertTrue((repo/'app.py').exists())
 
     def test_git_enumeration_failure_is_not_empty_selection(self):
+        from modules.config import AnalysisConfig
+
         repo = self.make_git_repository()
         original = subprocess.run
         def fail(args, **kwargs):
+            self.assertEqual(kwargs["timeout"], 17)
             if 'ls-files' in args:
                 raise subprocess.CalledProcessError(128, args, stderr=b'enumeration denied')
             return original(args, **kwargs)
         with patch('modules.local_source.subprocess.run', side_effect=fail):
             with self.assertRaisesRegex(LocalSourceError, 'ls-files'):
-                with prepare_local_source(repo):
+                with prepare_local_source(repo, config=AnalysisConfig(git_timeout_seconds=17)):
                     self.fail('Failed enumeration yielded a snapshot')
 
     def test_selected_file_disappearing_during_copy_is_not_a_worktree_deletion(self):
@@ -94,6 +97,38 @@ class PreparationTests(LocalFixture):
         (repo/'app.py').unlink()
         with prepare_local_source(repo) as snapshot:
             self.assertFalse((snapshot.path/'app.py').exists())
+
+    def test_file_and_directory_replacements_respect_the_selected_tree(self):
+        repo = self.make_git_repository()
+        package = repo / "unit.py"
+        nested = package / "core"
+        nested.mkdir(parents=True)
+        old = nested / "previous.py"
+        old.write_bytes(b"old = True\n")
+        git(repo, "add", "unit.py")
+        git(repo, "commit", "-m", "Record nested source")
+
+        old.unlink()
+        nested.rmdir()
+        package.rmdir()
+        package.write_bytes(b"standalone = True\n")
+        app = repo / "app.py"
+        app.unlink()
+        app.mkdir()
+        (app / "new.py").write_bytes(b"replacement = True\n")
+        status = git(repo, "status", "--short")
+        for options, expected in (
+            ({}, {"unit.py", "app.py/new.py"}),
+            ({"tracked_only": True}, set()),
+            ({"revision": "HEAD"}, {"unit.py/core/previous.py", "app.py"}),
+        ):
+            with self.subTest(options=options), prepare_local_source(repo, **options) as snapshot:
+                files = {
+                    p.relative_to(snapshot.path).as_posix()
+                    for p in snapshot.path.rglob("*.py") if p.is_file()
+                }
+                self.assertEqual(files, expected)
+        self.assertEqual(git(repo, "status", "--short"), status)
 
     def test_plain_directory_copy_denial_has_a_relative_cause(self):
         repo = self.make_plain_directory()
@@ -152,6 +187,16 @@ class KindEvidenceTests(LocalFixture):
         self.assertEqual(rows['app.py']['git_mode'],'100755')
         self.assertNotIn('submodule/must_not_measure.py',rows)
 
+        link = repo / "link.py"
+        link.unlink()
+        link.mkdir()
+        (link / "untracked.py").write_text("never_measure = True\n", encoding="utf-8")
+        with prepare_local_source(repo) as snapshot:
+            inventory = RepositoryInventory(snapshot.path, **snapshot.inventory_options)
+            reasons = {row.relative_path: row.exclusion_reason for row in inventory}
+            self.assertEqual(reasons["link.py"], "git_symlink")
+            self.assertNotIn("link.py/untracked.py", reasons)
+
     def test_exact_revision_with_git_link_needs_no_native_symlink_privilege(self):
         repo=self.make_kinds()
         result=self.result_of(self.analyze(repo,revision='HEAD'))
@@ -183,3 +228,26 @@ class KindEvidenceTests(LocalFixture):
         result=self.result_of(self.analyze(repo))
         self.assertEqual(result['metrics']['aggregate']['source_files'],1)
         self.assertEqual(result['analysis_status'],'complete')
+
+        tracked = self.make_git_repository()
+        folder = tracked / "unit"
+        folder.mkdir()
+        old = folder / "old.py"
+        old.write_bytes(b"old = True\n")
+        git(tracked, "add", "unit")
+        old.unlink()
+        folder.rmdir()
+        os.symlink(outside, folder, target_is_directory=True)
+        for tracked_only in (False, True):
+            with self.subTest(tracked_only=tracked_only), prepare_local_source(
+                tracked, tracked_only=tracked_only,
+            ) as snapshot:
+                inventory = RepositoryInventory(snapshot.path, **snapshot.inventory_options)
+                reasons = {row.relative_path: row.exclusion_reason for row in inventory}
+                self.assertNotIn("unit/external.py", reasons)
+                self.assertNotIn("unit/old.py", reasons)
+                if tracked_only:
+                    self.assertNotIn("unit", reasons)
+                else:
+                    self.assertEqual(reasons["unit"], "symlink")
+        self.assertTrue(folder.is_symlink())

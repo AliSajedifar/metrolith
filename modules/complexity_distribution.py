@@ -33,12 +33,17 @@ frequency table is exact and needs none, so none is invented.
 
 from __future__ import annotations
 
+from bisect import bisect_left
+from collections import Counter, defaultdict
+from operator import itemgetter
 from typing import Any, Iterable, Mapping, Sequence
 
 from modules.complexity_view import (
     STATE_COMPLETE,
     STATE_FAILED,
     UNAVAILABLE,
+    CognitiveCounts,
+    ledger_integer,
     render_value,
 )
 
@@ -152,46 +157,24 @@ CROSS_LANGUAGE_LIMITATION = (
 PROHIBITION_STATEMENTS: tuple[str, ...] = (DESCRIPTIVE_ONLY, NO_BUCKETS_STATEMENT)
 
 
-def _numeric(value: Any) -> int | None:
-    """One ledger cell as an integer, or ``None`` when it is not a measurement.
-
-    Ledger rows reach this module from two places with two representations: the
-    in-memory records carry `int`, and a CSV read-back carries `str` with `""`
-    for null. Both are accepted, and neither `""` nor `None` becomes 0.
-    """
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _row_status(row: Mapping[str, Any], field: str) -> str | None:
-    return row.get(_GOVERNING_STATUS[field])
+def _measurement(row: Mapping[str, Any], field: str) -> int | None:
+    if row.get(_GOVERNING_STATUS[field]) in _EVALUABLE_STATUSES:
+        return ledger_integer(row.get(field))
+    return None
 
 
 def measured_values(
     rows: Iterable[Mapping[str, Any]], field: str
 ) -> list[int]:
-    """Every measurement of one column, ascending.
+    """Ordered measurements of a single column, excluding unavailable cells."""
+    return sorted(v for row in rows if (v := _measurement(row, field)) is not None)
 
-    A row whose governing status is not evaluable contributed no measurement
-    and is excluded rather than counted as zero. A null cell under an evaluable
-    status is likewise excluded: for `cognitive_complexity` that is exactly the
-    row whose structural measurement failed.
-    """
-    values: list[int] = []
-    for row in rows:
-        if _row_status(row, field) not in _EVALUABLE_STATUSES:
-            continue
-        value = _numeric(row.get(field))
-        if value is not None:
-            values.append(value)
-    values.sort()
-    return values
+
+def _nearest_rank(count: int, position: int) -> int:
+    if not 0 < position <= 100:
+        raise ValueError(f"percentile position out of range: {position}")
+    # Exact integer ceil, independent of the platform's floating point rounding.
+    return (position * count + 99) // 100
 
 
 def percentile(ordered: Sequence[int], position: int) -> int | None:
@@ -202,21 +185,12 @@ def percentile(ordered: Sequence[int], position: int) -> int | None:
     """
     if not ordered:
         return None
-    if not 0 < position <= 100:
-        raise ValueError(f"percentile position out of range: {position}")
-    # ceil(position/100 * n) without floating point, so the rank does not
-    # depend on binary rounding of, say, 0.99 * 100.
-    count = len(ordered)
-    rank = -((-position * count) // 100)
-    return ordered[max(1, rank) - 1]
+    return ordered[_nearest_rank(len(ordered), position) - 1]
 
 
 def frequency(ordered: Sequence[int]) -> list[tuple[int, int]]:
     """Exact (value, count) pairs, ascending by value. Complete, never binned."""
-    table: dict[int, int] = {}
-    for value in ordered:
-        table[value] = table.get(value, 0) + 1
-    return sorted(table.items())
+    return sorted(Counter(ordered).items())
 
 
 def cumulative(ordered: Sequence[int]) -> list[dict[str, Any]]:
@@ -226,10 +200,13 @@ def cumulative(ordered: Sequence[int]) -> list[dict[str, Any]]:
     which is the question a frequency table alone makes the reader do by hand.
     The share is a proportion of the MEASURED population and is stated as such.
     """
-    total = len(ordered)
+    return _cumulative(frequency(ordered), len(ordered))
+
+
+def _cumulative(pairs: Sequence[tuple[int, int]], total: int) -> list[dict[str, Any]]:
     running = 0
     rows: list[dict[str, Any]] = []
-    for value, count in frequency(ordered):
+    for value, count in pairs:
         running += count
         rows.append({
             "value": value,
@@ -242,23 +219,32 @@ def cumulative(ordered: Sequence[int]) -> list[dict[str, Any]]:
 
 def distribution(rows: Sequence[Mapping[str, Any]], field: str) -> dict[str, Any]:
     """One column's distribution. Empty population yields nulls, never zeros."""
-    ordered = measured_values(rows, field)
-    total = len(ordered)
+    counts = Counter(v for row in rows if (v := _measurement(row, field)) is not None)
+    return _distribution(field, counts, len(rows))
+
+
+def _distribution(field: str, counts: Counter[int], row_count: int) -> dict[str, Any]:
+    pairs = sorted(counts.items())
+    total = counts.total()
+    cumulative_rows = _cumulative(pairs, total)
+    points: dict[str, int | None] = {}
+    for position in PERCENTILE_POSITIONS:
+        value = None
+        if total:
+            rank = _nearest_rank(total, position)
+            index = bisect_left(cumulative_rows, rank, key=itemgetter("at_or_below"))
+            value = cumulative_rows[index]["value"]
+        points[f"p{position}"] = value
     return {
         "field": field,
         "measured_count": total,
-        "unmeasured_count": len(rows) - total,
-        "min": ordered[0] if ordered else None,
-        "max": ordered[-1] if ordered else None,
-        "distinct_values": len(frequency(ordered)),
-        "percentiles": {
-            f"p{position}": percentile(ordered, position)
-            for position in PERCENTILE_POSITIONS
-        },
-        "frequency": [
-            {"value": value, "count": count} for value, count in frequency(ordered)
-        ],
-        "cumulative": cumulative(ordered),
+        "unmeasured_count": row_count - total,
+        "min": pairs[0][0] if pairs else None,
+        "max": pairs[-1][0] if pairs else None,
+        "distinct_values": len(pairs),
+        "percentiles": points,
+        "frequency": [{"value": value, "count": count} for value, count in pairs],
+        "cumulative": cumulative_rows,
     }
 
 
@@ -266,11 +252,62 @@ def _rendered(value: Any, *, measured: bool) -> str:
     return render_value(value, state=STATE_COMPLETE if measured else STATE_FAILED)
 
 
-def profile(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+class _Population:
+    def __init__(self) -> None:
+        self.row_count = 0
+        self.columns: dict[str, Counter[int]] = {field: Counter() for field in DISTRIBUTION_FIELDS}
+
+    def add(self, row: Mapping[str, Any], subgroup: _Population | None = None) -> None:
+        self.row_count += 1
+        if subgroup is not None:
+            subgroup.row_count += 1
+        for field in DISTRIBUTION_FIELDS:
+            value = _measurement(row, field)
+            if value is not None:
+                self.columns[field][value] += 1
+                if subgroup is not None:
+                    subgroup.columns[field][value] += 1
+
+
+class CallableSummary:
+    """One exact frequency table per subject, language and measured field."""
+
+    def __init__(self) -> None:
+        self.combined = _Population()
+        self.by_language: dict[str, _Population] = defaultdict(_Population)
+        self.cognitive = CognitiveCounts()
+
+    def add(self, row: Mapping[str, Any]) -> None:
+        language = row.get("detected_language")
+        subgroup = self.by_language[str(language)] if language else None
+        self.combined.add(row, subgroup)
+        # The cognitive aggregate follows the recorded cognitive state. Distribution
+        # columns additionally require their own governing row status.
+        self.cognitive.add(row)
+
+
+def summarize_by_subject(rows: Iterable[Mapping[str, Any]]) -> defaultdict[str, CallableSummary]:
+    """Consume the ledger once. Subjects without rows receive an empty summary."""
+    from modules.subject import subject_key_of
+
+    groups: defaultdict[str, CallableSummary] = defaultdict(CallableSummary)
+    for row in rows:
+        groups[subject_key_of(row)].add(row)
+    return groups
+
+
+def profile(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Every distributable column for one population of ledger rows."""
+    population = _Population()
+    for row in rows:
+        population.add(row)
+    return _profile(population)
+
+
+def _profile(population: _Population) -> dict[str, Any]:
     entries: list[dict[str, Any]] = []
     for field, label, status_field, definition in DISTRIBUTION_DEFINITIONS:
-        computed = distribution(rows, field)
+        computed = _distribution(field, population.columns[field], population.row_count)
         measured = computed["measured_count"] > 0
         entries.append({
             **computed,
@@ -288,7 +325,7 @@ def profile(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             },
         })
     return {
-        "row_count": len(rows),
+        "row_count": population.row_count,
         "percentile_positions": list(PERCENTILE_POSITIONS),
         "percentile_method": PERCENTILE_METHOD,
         "distributions": entries,
@@ -296,7 +333,7 @@ def profile(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 
 
 def presentation(
-    result: Mapping[str, Any], rows: Sequence[Mapping[str, Any]] = ()
+    result: Mapping[str, Any], rows: Iterable[Mapping[str, Any]] | CallableSummary = (),
 ) -> dict[str, Any]:
     """Everything a renderer needs for one repository's distributions.
 
@@ -316,14 +353,17 @@ def presentation(
     evaluable = state in complexity_view.EVALUABLE_STATES
 
     by_language: dict[str, Any] = {}
+    combined = None
     if evaluable:
-        grouped: dict[str, list[Mapping[str, Any]]] = {}
-        for row in rows:
-            language = row.get("detected_language")
-            if language:
-                grouped.setdefault(str(language), []).append(row)
-        for language, language_rows in sorted(grouped.items()):
-            by_language[language] = profile(language_rows)
+        if isinstance(rows, CallableSummary):
+            summary = rows
+        else:
+            summary = CallableSummary()
+            for row in rows:
+                summary.add(row)
+        combined = _profile(summary.combined)
+        for language, population in sorted(summary.by_language.items()):
+            by_language[language] = _profile(population)
 
     return {
         "state": state,
@@ -333,7 +373,7 @@ def presentation(
             (complexity_view.repository_block(result) or {})
             .get("complexity_contract_version")
         ),
-        "combined": profile(rows) if evaluable else None,
+        "combined": combined,
         "by_language": by_language,
     }
 
@@ -380,6 +420,7 @@ def frequency_head(
 
 
 __all__ = [
+    "CallableSummary",
     "COVERAGE_LIMITATION",
     "CROSS_LANGUAGE_LIMITATION",
     "DESCRIPTIVE_ONLY",
@@ -399,4 +440,5 @@ __all__ = [
     "presentation",
     "profile",
     "provenance",
+    "summarize_by_subject",
 ]

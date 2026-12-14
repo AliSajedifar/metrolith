@@ -13,7 +13,7 @@ Report View is derived, non-authoritative presentation data. It is not a run art
 - Format: `archlens-report-view`
 - Format version: `1.0.0`
 - Builder contract: `archlens-report-view-builder` `1.0.0`
-- Original Program context: ArchLens `3.8.0`; retained in Metrolith `4.0.0`
+- Original Program context: ArchLens `3.8.0`; retained in Metrolith `4.0.x` and `4.1.0`
 - Schema: `validation/resources/schemas/report_view-1.0.schema.json`
 
 The document has no self-digest, generation clock, random identifier, host identity, locale, or machine-local path. A caller may hash its canonical bytes externally.
@@ -60,7 +60,7 @@ That separate historical sample package preserves its original six payloads as e
 
 ## Compatibility
 
-Report View adds no public command or default output. Existing Summary, HTML, Fact Sheet, Dossier 1.0, Changed Markdown, Check JSON/text/SARIF, Hotspots, and Duplication products remain on their current paths and contracts. Report View is registered only in the schema store, not the standalone admissible-contract registry. These format/builder contracts remain 1.0.0 in Metrolith 4.0.0; the original 3.8.0 program context is historical. See [current components](USAGE.md#command-and-component-reference).
+Report View adds no public command or default output. Existing Summary, HTML, Fact Sheet, Dossier 1.0, Changed Markdown, Check JSON/text/SARIF, Hotspots, and Duplication products remain on their current paths and contracts. Report View is registered only in the schema store, not the standalone admissible-contract registry. Metrolith 4.0.x and 4.1.0 retain format and builder contract 1.0.0. The original 3.8.0 program context is historical. See [current components](USAGE.md#command-and-component-reference).
 
 ## Explicitly deferred UI decisions
 

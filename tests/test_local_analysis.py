@@ -27,7 +27,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from modules.config import ARTIFACT_SCHEMA_VERSION, AnalysisConfig
+from modules.config import PROGRAM_VERSION, ARTIFACT_SCHEMA_VERSION, AnalysisConfig
 from modules.local_source import (
     LocalSourceError,
     classify_local_source,
@@ -58,10 +58,13 @@ class LocalFixture(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
 
-    def make_git_repository(self, name: str = "project", *, origin: str | None = None) -> Path:
+    def make_git_repository(
+        self, name: str = "project", *, origin: str | None = None, object_format: str | None = None,
+    ) -> Path:
         path = self.root / name
         path.mkdir(parents=True)
-        subprocess.run(["git", "init", "-b", "main", str(path)],
+        options = [f"--object-format={object_format}"] if object_format else []
+        subprocess.run(["git", "init", "-b", "main", *options, str(path)],
                        check=True, capture_output=True)
         git(path, "config", "user.email", "tests@example.com")
         git(path, "config", "user.name", "Tests")
@@ -98,7 +101,7 @@ class LocalFixture(unittest.TestCase):
             temporary_directory=self.root / "worktrees",
             workers=1,
         )
-        with patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"):
+        with patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION):
             summary = run_benchmark(
                 repository_specs=[spec], config=config, acquisition_mode="offline",
                 command_line_arguments=["analyze"], single_repository=True,
@@ -115,10 +118,11 @@ class SubjectKeyResolutionTests(LocalFixture):
         identity = resolve_subject_identity(
             source_mode=SourceMode.LOCAL_WORKTREE_SNAPSHOT,
             explicit_subject_key="my-project",
-            repository_url="https://github.com/acme/other",
+            repository_url="https://local-alias@github.com/acme/other?hint=personal",
         )
         self.assertEqual(identity.subject_key, "my-project")
         self.assertIs(identity.subject_key_basis, SubjectKeyBasis.EXPLICIT)
+        self.assertEqual(identity.repository_url, "https://github.com/acme/other")
 
     def test_remote_locator_is_canonical_across_transports(self):
         keys = {
@@ -126,6 +130,8 @@ class SubjectKeyResolutionTests(LocalFixture):
             for locator in (
                 "https://github.com/Acme/App",
                 "https://github.com/acme/app.git",
+                "https://local-alias@github.com/acme/app.git?hint=personal#view",
+                "https://local-alias:placeholder@github.com/acme/app",
                 "git@github.com:acme/app.git",
                 "ssh://git@github.com/acme/app",
             )
@@ -134,12 +140,13 @@ class SubjectKeyResolutionTests(LocalFixture):
 
     def test_git_origin_is_used_when_no_remote_locator_is_supplied(self):
         repository = self.make_git_repository(
-            "with_origin", origin="https://github.com/acme/app.git"
+            "with_origin", origin="https://local-alias@github.com/acme/app.git?hint=personal#view"
         )
         identity = resolve_subject_identity(
             source_mode=SourceMode.LOCAL_WORKTREE_SNAPSHOT, local_path=repository
         )
         self.assertEqual(identity.subject_key, "github.com/acme/app")
+        self.assertEqual(identity.repository_url, "https://github.com/acme/app.git")
         self.assertIs(identity.subject_key_basis, SubjectKeyBasis.GIT_ORIGIN)
         self.assertTrue(identity.portable)
 
@@ -170,6 +177,23 @@ class SubjectKeyResolutionTests(LocalFixture):
             source_mode=SourceMode.LOCAL_WORKTREE_SNAPSHOT, local_path=repository
         )
         self.assertEqual(first.subject_key, second.subject_key)
+
+    def test_local_identity_uses_native_path_conventions(self):
+        import os
+        from modules.subject import local_fallback_subject_key
+
+        one = self.root / "Report"
+        other = self.root / "report"
+        one.mkdir()
+        if os.name == "nt":
+            self.assertEqual(local_fallback_subject_key(one), local_fallback_subject_key(other))
+        else:
+            other.mkdir(exist_ok=True)
+            self.assertNotEqual(local_fallback_subject_key(one), local_fallback_subject_key(other))
+            self.assertNotEqual(
+                local_fallback_subject_key(self.root / "a\\b" / "report"),
+                local_fallback_subject_key(self.root / "a" / "b" / "report"),
+            )
 
     def test_legacy_artifacts_derive_the_same_key_at_read_time(self):
         legacy = legacy_subject_identity("https://github.com/acme/app")
@@ -221,6 +245,100 @@ class SnapshotScopeTests(LocalFixture):
             self.assertIs(
                 snapshot.working_tree_state, WorkingTreeState.CLEAN_WORKTREE
             )
+
+    def test_committed_tree_ignores_archive_filters_and_worktree_changes(self):
+        from modules.inventory import RepositoryInventory
+
+        repository = self.make_git_repository()
+        (repository / ".gitattributes").write_bytes(
+            b"app.py export-ignore\nversion.py export-subst\nlarge.dat -text\n"
+        )
+        original = b'identity = "$Format:%H$"\n'
+        (repository / "version.py").write_bytes(original)
+        binary = b"\xff\0" * (512 * 1024 + 1)
+        (repository / "large.dat").write_bytes(binary)
+        (repository / "empty.py").touch()
+        excluded = repository / "node_modules" / "fixture"
+        excluded.mkdir(parents=True)
+        (excluded / "unused.py").write_bytes(b"x = 1\n")
+        domain = repository / "src" / "models" / "vendors"
+        domain.mkdir(parents=True)
+        (domain / "supplier.py").write_bytes(b"class Supplier: pass\n")
+        nested = repository / "third" / ".hg"
+        nested.mkdir(parents=True)
+        (nested / "requires").write_bytes(b"fixture\n")
+        git(repository, "add", "-A")
+        for name, target in (
+            ("link.py", "node_modules/fixture/unused.py"),
+            ("folder.py", "node_modules/fixture"),
+            ("broken.py", "node_modules/missing"),
+        ):
+            (repository / name).write_bytes(target.encode("ascii"))
+            blob = git(repository, "hash-object", "-w", name)
+            git(repository, "update-index", "--add", "--cacheinfo", f"120000,{blob},{name}")
+        git(repository, "commit", "-m", "Set archive attributes")
+        (repository / "version.py").write_bytes(b"edited = True\n")
+        with prepare_local_source(repository, revision="HEAD") as snapshot:
+            self.assertEqual((snapshot.path / "version.py").read_bytes(), original)
+            self.assertEqual((snapshot.path / "app.py").read_text(encoding="utf-8"), PYTHON_SOURCE)
+            self.assertEqual((snapshot.path / "large.dat").read_bytes(), binary)
+            self.assertEqual((snapshot.path / "empty.py").read_bytes(), b"")
+            self.assertEqual(list((snapshot.path / "node_modules").iterdir()), [])
+            inventory = RepositoryInventory(snapshot.path, **snapshot.inventory_options)
+            self.assertIn("node_modules/fixture/unused.py", snapshot.git_entries)
+            self.assertEqual(inventory.git_mode_entry_count, len(snapshot.git_entries))
+            self.assertTrue(inventory.get("link.py").git_symlink_target_exists)
+            self.assertTrue(inventory.get("folder.py").git_symlink_target_exists)
+            self.assertFalse(inventory.get("broken.py").git_symlink_target_exists)
+            self.assertEqual(inventory.nested_repositories, ["third"])
+            self.assertIn("node_modules", {row["path"] for row in inventory.pruned_directories})
+            self.assertIsNotNone(inventory.get("src/models/vendors/supplier.py"))
+        self.assertEqual((repository / "version.py").read_bytes(), b"edited = True\n")
+
+    def test_unborn_branch_and_staging_the_last_deletion_have_distinct_heads(self):
+        repository = self.make_plain_directory()
+        git(repository, "init", "-b", "main")
+        git(repository, "add", "app.py")
+        with prepare_local_source(repository, tracked_only=True) as snapshot:
+            self.assertIsNone(snapshot.analyzed_commit_sha)
+            self.assertTrue((snapshot.path / "app.py").is_file())
+            self.assertEqual(snapshot.modified_tracked_count, 1)
+        git(repository, "-c", "user.name=Tests", "-c", "user.email=tests@example.com",
+            "commit", "-m", "Create HEAD")
+        head = git(repository, "rev-parse", "HEAD")
+        git(repository, "rm", "--cached", "app.py")
+        with prepare_local_source(repository, tracked_only=True) as snapshot:
+            self.assertEqual(snapshot.analyzed_commit_sha, head)
+            self.assertFalse((snapshot.path / "app.py").exists())
+            self.assertEqual(snapshot.working_tree_state, WorkingTreeState.DIRTY_WORKTREE)
+
+    def test_worktree_status_is_scoped_to_the_chosen_subdirectory(self):
+        repository = self.make_git_repository()
+        subtree = repository / "src"
+        subtree.mkdir()
+        (subtree / "mod.py").write_bytes(b"value = 7\n")
+        git(repository, "add", "src")
+        git(repository, "commit", "-m", "Add subtree")
+        (repository / "app.py").write_bytes(b"outside = True\n")
+        with prepare_local_source(subtree) as snapshot:
+            self.assertEqual(snapshot.working_tree_state, WorkingTreeState.CLEAN_WORKTREE)
+            self.assertTrue((snapshot.path / "mod.py").is_file())
+        with patch.object(subprocess, "run", side_effect=FileNotFoundError("git")):
+            with self.assertRaises(LocalSourceError), prepare_local_source(subtree):
+                self.fail("a Git worktree cannot silently become a plain directory")
+
+    def test_bare_repository_needs_a_revision_and_plain_directory_has_no_index(self):
+        repository = self.make_git_repository()
+        bare = self.root / "bare.git"
+        git(repository, "clone", "--bare", "--no-hardlinks", str(repository), str(bare))
+        with self.assertRaisesRegex(LocalSourceError, "--revision"), prepare_local_source(bare):
+            self.fail("bare administrative data was measured as source")
+        with prepare_local_source(bare, revision="HEAD") as snapshot:
+            self.assertTrue((snapshot.path / "app.py").is_file())
+        with self.assertRaisesRegex(LocalSourceError, "--tracked-only"), prepare_local_source(
+            self.make_plain_directory(), tracked_only=True
+        ):
+            self.fail("tracked-only selection was ignored")
 
     def test_dirty_tracked_modification_is_recorded(self):
         repository = self.make_git_repository("dirty")
@@ -284,22 +402,44 @@ class ScopeHashTests(LocalFixture):
 
     def test_changed_worktree_changes_the_scope_hash(self):
         """Scenario L."""
+        from modules.cli.compare_command import EXACT_RECONCILIATION, build_comparison
+        from validation.artifact_io.reader import open_run
+
         repository = self.make_git_repository("scope")
-        first = self.result_of(self.analyze(repository, output="a"))
+        left = self.analyze(repository, output="a")
+        first = self.result_of(left)
         (repository / "app.py").write_text(
             PYTHON_SOURCE + "    def extra(self):\n        return 2\n", encoding="utf-8"
         )
-        second = self.result_of(self.analyze(repository, output="b"))
+        right = self.analyze(repository, output="b")
+        second = self.result_of(right)
         self.assertNotEqual(
             first["analysis_scope_hash"], second["analysis_scope_hash"]
         )
         self.assertEqual(first["subject_key"], second["subject_key"])
+        self.assertIsNone(first["repository_url"])
+        result = build_comparison(open_run(left), open_run(right), repository=first["subject_key"])
+        self.assertEqual(
+            {item["dimension"]: item["observed_delta"] for item in result["differences"]},
+            {"lines_of_code": 2, "methods_functions": 1},
+        )
+        for item in result["differences"]:
+            self.assertEqual(item["key"], first["subject_key"])
+            self.assertEqual(item["evidence_level"], EXACT_RECONCILIATION)
+            self.assertEqual(item["residual"], 0)
 
     def test_identical_content_produces_an_identical_scope_hash(self):
+        from modules.cli.performance_command import build_profile
+        from validation.artifact_io.reader import open_run
+
         one = self.make_plain_directory("same_one")
         two = self.make_plain_directory("same_two")
-        first = self.result_of(self.analyze(one, output="c"))
-        second = self.result_of(self.analyze(two, output="d"))
+        left, right = self.analyze(one, output="c"), self.analyze(two, output="d")
+        first, second = self.result_of(left), self.result_of(right)
+        self.assertNotEqual(
+            build_profile(open_run(left))["cohort_or_case_hash"],
+            build_profile(open_run(right))["cohort_or_case_hash"],
+        )
         self.assertEqual(
             first["analysis_scope_hash"], second["analysis_scope_hash"],
             "identical measured bytes must produce an identical scope hash",
@@ -461,22 +601,9 @@ class ScopeHashBoundaryTests(LocalFixture):
 
         self.assertEqual(ANALYSIS_SCOPE_HASH_VERSION, "2.0.0")
 
-    def test_the_scope_hash_correction_did_not_drive_an_artifact_bump(self):
-        """A construction correction is not a contract change.
-
-        Artifact Schema later moved to 1.8.0, but for an unrelated reason
-        (RECOVERY-SHA). The property here is that `analysis_scope_hash`'s
-        persisted field and meaning never changed, so the scope-hash work
-        contributed no schema version of its own -- checked by asserting the
-        digest is still carried by its own construction version.
-        """
-        from modules.subject import ANALYSIS_SCOPE_HASH_VERSION
-
-        self.assertEqual(ANALYSIS_SCOPE_HASH_VERSION, "2.0.0")
-
 
 class ArtifactIdentityTests(LocalFixture):
-    def test_a_local_run_declares_1_7_and_validates_literally(self):
+    def test_a_local_run_declares_the_native_schema_and_validates_literally(self):
         from modules.cli.validate_command import schema_only_report
 
         run = self.analyze(self.make_plain_directory("v17"))
@@ -488,7 +615,19 @@ class ArtifactIdentityTests(LocalFixture):
 
     def test_a_non_git_directory_uses_the_normalized_git_evidence(self):
         """Scenario H: status plus reason, not a compound value."""
-        result = self.result_of(self.analyze(self.make_plain_directory("nogit")))
+        original = subprocess.run
+
+        def no_git(command, *args, **kwargs):
+            if command[0] == "git":
+                raise FileNotFoundError("git")
+            return original(command, *args, **kwargs)
+
+        with patch.object(subprocess, "run", no_git):
+            run = self.analyze(self.make_plain_directory("nogit"))
+        result = self.result_of(run)
+        self.assertEqual(json.loads((run / "run_manifest.json").read_bytes())["git_version"], "unavailable")
+        self.assertEqual(result["metrics"]["aggregate"]["source_files"], 1)
+        self.assertEqual(result["analysis_status"], "complete")
         self.assertEqual(result["source_mode"], "local_directory_snapshot")
         self.assertEqual(result["git_mode_map_status"], "unavailable")
         self.assertEqual(result["git_mode_map_reason"], "not_git_repository")
@@ -754,25 +893,97 @@ class LocalRunIndependentValidationTests(LocalFixture):
     """
 
     def _subject(self, run):
+        from validation.artifact_io.reader import open_run
         from validation.scripts.validate_outputs import validate_run
 
         report = validate_run(run)
         self.assertTrue(report["passed"], report["failures"])
+        view = open_run(run)
+        row, = view.normalized_input
+        self.assertEqual(row["subject_key"], view.repositories[0]["subject_key"])
+        self.assertEqual(row["execution_disposition"], "executed")
+        self.assertEqual(row["acquisition_outcome"], "succeeded")
+        self.assertTrue(row["measured_scope_inclusion"])
+        self.assertEqual(row["analyzed_sha"],
+                         view.repositories[0]["acquisition"]["analyzed_commit_sha"] or None)
+        self.assertEqual(len(view.table("repositories_frozen.csv")), 0)
         return report
 
     def test_a_directory_snapshot_passes_independent_validation(self):
+        from modules.cli.reproduce_command import STATE_NOT_REPRODUCIBLE, preflight
+        from validation.artifact_io.reader import open_run
+
         run = self.analyze(self.make_plain_directory("iv_dir"), output="iv_dir_out")
         report = self._subject(run)
+        self.assertEqual(preflight(open_run(run))["assurance_state"], STATE_NOT_REPRODUCIBLE)
         self.assertEqual(len(report["repository_durations"]), 1)
         # Identity, not the locator, is what the duration record is attributed to.
         self.assertTrue(report["repository_durations"][0]["subject_key"])
         self.assertIsNone(report["repository_durations"][0]["repository_url"])
 
+    def test_local_cli_records_and_applies_file_selection(self):
+        import sys
+
+        source = self.make_plain_directory("CLI project")
+        (source / "large.py").write_bytes(b"x = 1\n" * 24)
+        (source / "README.md").write_bytes(b"Read me\n")
+        # A common invocation uses the project itself as the workspace.
+        workspace = source
+        command = [
+            sys.executable, "-m", "pipeline", "analyze",
+            "--full-inventory", "--max-source-file-size", "64", "--expected-language", "Python",
+            "--workspace", str(workspace), str(source),
+        ]
+        completed = subprocess.run(command, capture_output=True)
+        self.assertEqual(completed.returncode, 0, (completed.stderr, completed.stdout))
+        manifest, = (workspace / "metrolith-output" / "runs").glob("*/run_manifest.json")
+        run = manifest.parent
+        self._subject(run)
+        header = json.loads(manifest.read_bytes())
+        self.assertEqual(header["command_line_arguments"][1], str(source.resolve()))
+        self.assertEqual(header["effective_configuration"]["max_source_file_size_bytes"], 64)
+        result = self.result_of(run)
+        self.assertEqual(result["expected_language"], "Python")
+        self.assertEqual(result["analysis_status"], "partial")
+        inventory = json.loads(next((run / "file_inventory").glob("*.json")).read_bytes())
+        self.assertEqual(
+            {row["relative_path"]: row["parse_status"] for row in inventory["files"]},
+            {"app.py": "complete", "large.py": "failed", "README.md": "not_applicable"},
+        )
+        reports = workspace / "metrolith-output"
+        # Keep user files in the same root, even a Run-shaped directory
+        # that lacks matching lifecycle evidence.
+        lookalike = reports / "runs" / "20260801T000000Z_n001_123456abcdef"
+        lookalike.mkdir()
+        (lookalike / "run_status.json").write_bytes(b'{"run_id":"unrelated"}')
+        (lookalike / "user.py").write_bytes(b"keep = True\n")
+        temp = self.root / "separate temporary storage"
+        temp.mkdir()
+        config = AnalysisConfig.from_env(workspace=workspace, temporary_directory=temp)
+        with prepare_local_source(source, config=config) as snapshot:
+            self.assertTrue(snapshot.path.is_relative_to(temp.resolve()))
+            self.assertFalse((snapshot.path / run.relative_to(source)).exists())
+            self.assertFalse((snapshot.path / "metrolith-output/latest_run.json").exists())
+            self.assertTrue((snapshot.path / lookalike.relative_to(source) / "user.py").is_file())
+        self.assertEqual(list(temp.iterdir()), [])
+
     def test_a_worktree_snapshot_passes_independent_validation(self):
-        run = self.analyze(self.make_git_repository("iv_wt"), output="iv_wt_out")
+        origin = "https://local-alias@github.com/acme/app.git?hint=personal"
+        repository = self.make_git_repository("iv_wt", origin=origin)
+        output = repository / "custom-reports"
+        run = self.analyze(repository, output=output)
         self._subject(run)
         result = self.result_of(run)
         self.assertEqual(result["source_mode"], "local_worktree_snapshot")
+        self.assertEqual(result["subject_key"], "github.com/acme/app")
+        self.assertEqual(result["working_tree_state"], "clean_worktree")
+        self.assertEqual(result["repository_url"], "https://github.com/acme/app.git")
+        self.assertEqual(git(repository, "remote", "get-url", "origin"), origin)
+        for file in run.rglob("*"):
+            if file.is_file():
+                data = file.read_bytes()
+                self.assertNotIn(b"local-alias@", data, file.name)
+                self.assertNotIn(b"?hint=personal", data, file.name)
         # HEAD is recorded as provenance even though the analyzed bytes are the
         # worktree's, so `commit_verification_status` is `not_applicable` and a
         # SHA is still present. The validator must accept exactly that pairing.
@@ -781,19 +992,53 @@ class LocalRunIndependentValidationTests(LocalFixture):
         )
         self.assertRegex(result["acquisition"]["analyzed_commit_sha"], r"^[0-9a-f]{40}$")
 
+        config = AnalysisConfig.from_env(workspace=self.root, output_root=output)
+        with prepare_local_source(repository, config=config) as snapshot:
+            self.assertEqual(snapshot.untracked_included_count, 0)
+            self.assertIs(snapshot.working_tree_state, WorkingTreeState.CLEAN_WORKTREE)
+        (output / "user.py").write_bytes(b"untracked = True\n")
+        tracked = run / "tracked.py"
+        tracked.write_bytes(b"tracked = True\n")
+        git(repository, "add", "--", tracked.relative_to(repository).as_posix())
+        with prepare_local_source(repository, config=config) as snapshot:
+            self.assertEqual(snapshot.untracked_included_count, 1)
+            self.assertTrue((snapshot.path / tracked.relative_to(repository)).exists())
+            self.assertTrue((snapshot.path / "custom-reports" / "user.py").exists())
+            self.assertIs(snapshot.working_tree_state, WorkingTreeState.DIRTY_WORKTREE)
+
     def test_an_exact_revision_passes_independent_validation(self):
-        repository = self.make_git_repository("iv_rev")
-        head = git(repository, "rev-parse", "HEAD").strip()
-        run = self.analyze(repository, revision=head, output="iv_rev_out")
-        self._subject(run)
-        result = self.result_of(run)
-        self.assertEqual(result["source_mode"], "local_git_revision")
-        self.assertEqual(
-            result["acquisition"]["commit_verification_status"], "verified"
-        )
+        from validation.artifact_io.reader import open_run
+        from validation.artifact_io.schema_store import schema_name_for, validate_document
+
+        for object_format, width in (("sha1", 40), ("sha256", 64)):
+            with self.subTest(object_format=object_format):
+                name = f"iv_rev_{object_format}"
+                repository = self.make_git_repository(name, object_format=object_format)
+                head = git(repository, "rev-parse", "HEAD").strip()
+                self.assertEqual(len(head), width)
+                revision = head if width == 64 else "HEAD"
+                run = self.analyze(repository, revision=revision, output=f"{name}_out")
+                self._subject(run)
+                result = self.result_of(run)
+                self.assertEqual(result["source_mode"], "local_git_revision")
+                self.assertEqual(result["acquisition"]["commit_verification_status"], "verified")
+                self.assertEqual(result["acquisition"]["analyzed_commit_sha"], head)
+                self.assertEqual(result["acquisition"]["resolved_ref"], revision)
+                view = open_run(run)
+                for contract, row in (
+                    ("normalized_input_row", view.normalized_input[0]),
+                    ("contribution_row", next(view.stream_contributions())),
+                ):
+                    self.assertEqual(row["requested_sha"], head if width == 64 else None)
+                    self.assertEqual(row["analyzed_sha"], head)
+                    self.assertEqual(validate_document(contract, dict(row), contract), [])
+                    old = schema_name_for(contract, "1.12.0")
+                    errors = validate_document(old, dict(row), contract)
+                    self.assertEqual(bool(errors), width == 64)
 
     def test_a_local_run_is_literally_schema_valid_with_no_waivers(self):
         from modules.cli.validate_command import schema_only_report
+        from validation.scripts.validate_outputs import validate_run
 
         run = self.analyze(self.make_plain_directory("iv_schema"), output="iv_schema_out")
         report = schema_only_report(run)
@@ -803,6 +1048,16 @@ class LocalRunIndependentValidationTests(LocalFixture):
             report["schema_contract_evaluated"], ARTIFACT_SCHEMA_VERSION
         )
         self.assertTrue(report["satisfies_current_schema"])
+
+        status = run / "run_status.json"
+        data = json.loads(status.read_bytes())
+        data["run_id"] = "a" * 12 if data["run_id"] != "a" * 12 else "b" * 12
+        status.write_text(json.dumps(data), encoding="utf-8")
+        self.assertIn("run_status.json and run_manifest.json run IDs differ", validate_run(run)["failures"])
+        status.rename(run / "missing-status")
+        report = schema_only_report(run)
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["satisfies_current_schema"])
 
 
 if __name__ == "__main__":

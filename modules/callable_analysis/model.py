@@ -14,9 +14,8 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any
 
-from modules.config import COMPLEXITY_CONTRACT_VERSION
+from modules.config import COMPLEXITY_CONTRACT_VERSION as COMPLEXITY_CONTRACT_VERSION
 
 #: The contract version is owned by ``modules.config`` and re-exported here for
 #: the established callable-analysis API. Artifact writers must not redeclare it.

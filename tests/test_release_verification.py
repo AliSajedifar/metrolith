@@ -1,8 +1,8 @@
 import argparse
-import gzip
 import importlib.util
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import pipeline
+from modules.config import PROGRAM_VERSION
 
 
 REPOSITORY = Path(__file__).resolve().parent.parent
@@ -57,7 +58,7 @@ class ReleaseVerificationLockTests(unittest.TestCase):
             self.assertIsNotNone(match, requirement)
             name = release_verify._NORMALIZE_NAME.sub("-", match.group(1)).lower()
             self.assertEqual(self.pins.get(name), match.group(2), requirement)
-        self.assertEqual(backend, ["setuptools==83.0.0"])
+        self.assertEqual(backend, [f"setuptools=={self.pins['setuptools']}"])
 
     def test_ci_uses_lock_full_action_shas_and_single_verifier(self):
         workflow = (REPOSITORY / ".github" / "workflows" / "ci.yml").read_text(
@@ -104,7 +105,7 @@ class ReleaseVerificationProcedureTests(unittest.TestCase):
             env=release_verify._base_environment(),
         )
 
-        self.assertEqual(completed.stdout.strip(), "Metrolith 4.0.1")
+        self.assertEqual(completed.stdout.strip(), f"Metrolith {PROGRAM_VERSION}")
         self.assertEqual(self._source_bytecode_snapshot(), before)
 
     def test_version_preflight_bytecode_guard_has_a_positive_control(self):
@@ -160,37 +161,94 @@ class ReleaseVerificationProcedureTests(unittest.TestCase):
             path.relative_to(REPOSITORY).as_posix()
             for path in release_verify._program_python_sources(REPOSITORY)
         }
-        self.assertIn("pipeline.py", sources)
-        self.assertIn("validation/conformance/__main__.py", sources)
+        self.assertTrue({
+            "pipeline.py", "archlens_json.py", "tools/prepare_pypi.py",
+            ".github/actions/metrolith-check/metrolith_action.py",
+            "validation/conformance/__main__.py", "validation/differential/track_a.py",
+        } <= sources)
         self.assertFalse(any("/data/" in path for path in sources))
         self.assertFalse(any("/corpus/" in path for path in sources))
 
-    def test_sdist_tar_and_gzip_normalization_is_deterministic(self):
+    def test_reconciliation_compares_content_even_if_names_and_sizes_match(self):
         with tempfile.TemporaryDirectory() as directory:
-            first = Path(directory) / "first.tar.gz"
-            second = Path(directory) / "second.tar.gz"
-            for path, member_mtime, gzip_mtime in (
-                (first, 1, 11),
-                (second, 2, 22),
-            ):
-                tar_payload = io.BytesIO()
-                with tarfile.open(fileobj=tar_payload, mode="w") as archive:
-                    member = tarfile.TarInfo("metrolith-4.0.0/file.txt")
-                    member.size = len(b"same payload")
-                    member.mtime = member_mtime
-                    member.uid = member_mtime
-                    member.uname = f"builder-{member_mtime}"
-                    archive.addfile(member, io.BytesIO(b"same payload"))
-                path.write_bytes(gzip.compress(tar_payload.getvalue(), mtime=gzip_mtime))
+            folder = Path(directory)
+            verifier = release_verify.ReleaseVerifier(folder)
+            (folder / "probe.py").write_bytes(b"x = 1\n")
+            listing = subprocess.CompletedProcess([], 0, "probe.py\0", "")
+            for value in (b"x = 1\n", b"x = 2\n"):
+                with tarfile.open(folder / "reconciliation-source.tar", "w") as archive:
+                    member = tarfile.TarInfo("probe.py")
+                    member.size = len(value)
+                    archive.addfile(member, io.BytesIO(value))
+                with mock.patch.object(release_verify, "run_command", return_value=listing):
+                    if value == b"x = 1\n":
+                        self.assertEqual(verifier.verify_source_reconciliation(folder)["changed_count"], 0)
+                    else:
+                        with self.assertRaisesRegex(release_verify.VerificationFailure, r"changed=.*probe\.py"):
+                            verifier.verify_source_reconciliation(folder)
 
-            release_verify._normalize_sdist_archive(first, mtime=123)
-            release_verify._normalize_sdist_archive(second, mtime=123)
+    def test_sdist_tar_and_gzip_normalization_is_deterministic(self):
+        payloads = {
+            "package/empty": b"",
+            "package/small.txt": b"same payload",
+            "package/" + "a" * 115: bytes(range(256)) * 1025,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / f"{number}.tar.gz" for number in (1, 2)]
+            for number, path in enumerate(paths, start=1):
+                with tarfile.open(path, "w:gz") as archive:
+                    for name in sorted(payloads, reverse=number == 2):
+                        member = tarfile.TarInfo(name)
+                        member.size = len(payloads[name])
+                        member.mtime = member.uid = number
+                        member.uname = f"builder-{number}"
+                        archive.addfile(member, io.BytesIO(payloads[name]))
+                release_verify._normalize_sdist_archive(path, mtime=123)
 
-            self.assertEqual(first.read_bytes(), second.read_bytes())
-            with tarfile.open(first, "r:gz") as archive:
-                extracted = archive.extractfile("metrolith-4.0.0/file.txt")
-                self.assertIsNotNone(extracted)
-                self.assertEqual(extracted.read(), b"same payload")
+            self.assertEqual(paths[0].read_bytes(), paths[1].read_bytes())
+            with tarfile.open(paths[0], "r:gz") as archive:
+                self.assertEqual(archive.getnames(), sorted(payloads))
+                for member in archive:
+                    self.assertEqual((member.uid, member.uname, member.mtime), (0, "", 123))
+                    with archive.extractfile(member) as extracted:
+                        self.assertEqual(extracted.read(), payloads[member.name])
+
+    def test_failed_normalization_keeps_original_and_cleans_temporary_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "duplicate.tar.gz"
+            with tarfile.open(path, "w:gz") as archive:
+                for value in (b"1", b"2"):
+                    member = tarfile.TarInfo("package/repeated")
+                    member.size = 1
+                    archive.addfile(member, io.BytesIO(value))
+            original = path.read_bytes()
+            with self.assertRaisesRegex(release_verify.VerificationFailure, "repeated"):
+                release_verify._normalize_sdist_archive(path, mtime=123)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_inherited_collection_only_cannot_pass_release_checks_without_execution(self):
+        with mock.patch.object(sys, "path", [str(REPOSITORY / "tools"), *sys.path]):
+            import prepare_pypi
+
+        overrides = {"PYTEST_ADDOPTS": "--collect-only", "PYTEST_PLUGINS": "not_a_release_plugin"}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, overrides):
+            root = Path(directory)
+            marker = root / "executed"
+            (root / "test_probe.py").write_text(
+                "from pathlib import Path\n\ndef test_probe():\n    Path('executed').touch()\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(release_verify, "_ACTIVE_LOG_DIRECTORY", root):
+                release_verify.ReleaseVerifier(root).run_full_suite()
+            self.assertTrue(marker.is_file())
+            marker.unlink()
+            prepare_pypi.run(
+                [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "test_probe.py"],
+                root, root, "probe",
+            )
+            self.assertTrue(marker.is_file())
+            self.assertEqual(os.environ["PYTEST_ADDOPTS"], "--collect-only")
 
     def test_output_path_inside_repository_is_refused(self):
         with self.assertRaises(release_verify.VerificationFailure):

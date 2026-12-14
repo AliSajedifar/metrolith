@@ -1,4 +1,4 @@
-"""Per-callable complexity ledger and aggregates (Artifact Schema 1.9.0).
+"""Per-callable complexity ledger and aggregates (row contract 1.10.0).
 
 Mirrors ``modules.contribution_ledger`` deliberately: same column-order-is-the-
 contract rule, same null-vs-empty cell rendering, same partition threshold, same
@@ -17,14 +17,18 @@ descriptive label, and Policy v2 is not in this phase.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from modules.config import COMPLEXITY_CONTRACT_VERSION
+from modules.ledger_storage import (
+    CONTAINER_PARTITIONED_CSV as CONTAINER_PARTITIONED_CSV,
+    CONTAINER_SINGLE_CSV as CONTAINER_SINGLE_CSV,
+    write_csv_ledger,
+)
 from modules.subject import subject_key_of
 
-#: Column order is fixed by `callable_row-1.9.schema.json`.
+#: Column order is fixed by `callable_row-1.10.schema.json`.
 CALLABLE_COLUMNS: tuple[str, ...] = (
     "subject_key",
     "repository_url",
@@ -70,9 +74,6 @@ CALLABLE_COLUMNS: tuple[str, ...] = (
 #: single file must be read whole to validate one repository.
 SINGLE_FILE_ROW_THRESHOLD = 50_000
 
-CONTAINER_SINGLE_CSV = "single_csv"
-CONTAINER_PARTITIONED_CSV = "partitioned_csv"
-
 STATUS_COMPLETE = "complete"
 STATUS_PARTIAL = "partial"
 STATUS_FAILED = "failed"
@@ -99,15 +100,6 @@ AGGREGATE_FIELDS: tuple[str, ...] = (
     "formal_parameter_count_median",
     "formal_parameter_count_max",
 )
-
-
-def _cell(value: Any) -> str:
-    """Render one cell, keeping null distinct from zero and from empty."""
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "True" if value else "False"
-    return str(value)
 
 
 def lower_median(values: Sequence[int]) -> int | None:
@@ -280,67 +272,8 @@ def write_ledger(
     run_dir: Path, rows: Sequence[Mapping[str, Any]], *, writer
 ) -> dict[str, Any]:
     """Write the callables ledger and return its container descriptor."""
-    container = (
-        CONTAINER_PARTITIONED_CSV
-        if len(rows) > SINGLE_FILE_ROW_THRESHOLD
-        else CONTAINER_SINGLE_CSV
+    return write_csv_ledger(
+        run_dir, rows, writer=writer, stem="callables", columns=CALLABLE_COLUMNS,
+        threshold=SINGLE_FILE_ROW_THRESHOLD, row_contract_version="1.10.0",
+        ordering="subject_key, relative_path, start_line, callable_row_id",
     )
-    partitions: list[dict[str, Any]] = []
-
-    if container == CONTAINER_SINGLE_CSV:
-        writer(
-            run_dir / "callables.csv",
-            list(CALLABLE_COLUMNS),
-            [{name: _cell(row.get(name)) for name in CALLABLE_COLUMNS} for row in rows],
-        )
-        partitions.append(
-            {
-                "path": "callables.csv",
-                "repository_url": None,
-                "row_count": len(rows),
-                "sha256": None,
-            }
-        )
-    else:
-        grouped: dict[str, list[Mapping[str, Any]]] = {}
-        for row in rows:
-            grouped.setdefault(str(row.get("subject_key") or ""), []).append(row)
-        for index, key in enumerate(sorted(grouped)):
-            group = grouped[key]
-            name = f"callables/{index:05d}.csv"
-            writer(
-                run_dir / name,
-                list(CALLABLE_COLUMNS),
-                [
-                    {column: _cell(item.get(column)) for column in CALLABLE_COLUMNS}
-                    for item in group
-                ],
-            )
-            partitions.append(
-                {
-                    "path": name,
-                    "repository_url": (group[0].get("repository_url") if group else None),
-                    "row_count": len(group),
-                    "sha256": None,
-                }
-            )
-
-    return {
-        "container_format": container,
-        "row_contract_version": "1.9.0",
-        "row_count": len(rows),
-        "compression": None,
-        "ordering": "subject_key, relative_path, start_line, callable_row_id",
-        "partitions": partitions,
-        "selection_evidence": {
-            "single_file_row_threshold": SINGLE_FILE_ROW_THRESHOLD,
-            "observed_row_count": len(rows),
-            "decision": (
-                "row count is within the single-file threshold"
-                if container == CONTAINER_SINGLE_CSV
-                else "row count exceeds the single-file threshold; partitioned "
-                     "per subject so validating one repository does not require "
-                     "reading the whole cohort"
-            ),
-        },
-    }

@@ -30,7 +30,7 @@ from unittest.mock import patch
 
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from validation.artifact_io.schema_store import (
     SCHEMA_REGISTRY,
     load_schema,
@@ -114,7 +114,7 @@ class RunFixture(unittest.TestCase):
         )
         with (
             patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             summary = run_benchmark(
                 [self.input], config, "offline", command_line_arguments=["test"]
@@ -133,10 +133,7 @@ class ExplainOutputContractTests(RunFixture):
             text=True,
             encoding="utf-8",
         )
-        self.assertIn(
-            result.returncode, (0, 1, 2, 3),
-            f"explain crashed: {result.stderr[-800:]}",
-        )
+        self.assertEqual(result.returncode, 0, result.stderr[-800:])
         payload = json.loads(result.stdout)
 
         violations = validate_document("explain_output", payload, "explain.json")
@@ -145,6 +142,9 @@ class ExplainOutputContractTests(RunFixture):
             [],
             "explain output violates its own registered schema",
         )
+        self.assertTrue(validate_document(
+            "explain_output", dict(payload, something_new=1), "explain.json"
+        ))
 
     def test_the_emitted_version_matches_the_registered_schema_version(self):
         from modules.cli.explain_command import EXPLANATION_FORMAT_VERSION
@@ -156,20 +156,6 @@ class ExplainOutputContractTests(RunFixture):
             EXPLANATION_FORMAT_VERSION,
         )
 
-    def test_the_schema_still_forbids_undeclared_properties(self):
-        """1.1 must not have been "fixed" by simply loosening the schema."""
-        self.assertFalse(load_schema("explain_output").get("additionalProperties"))
-
-    def test_an_undeclared_property_is_still_rejected(self):
-        run = self.build_run()
-        from modules.cli.explain_command import build_explanation
-        from modules.diagnostics import project_run
-        from validation.artifact_io.reader import open_run
-
-        payload = dict(build_explanation(project_run(open_run(run))))
-        payload["something_new"] = 1
-        self.assertTrue(validate_document("explain_output", payload, "explain.json"))
-
     def test_historical_1_0_is_retained_unchanged(self):
         self.assertIn("explain_output_1_0_historical", SCHEMA_REGISTRY)
         self.assertEqual(schema_version("explain_output_1_0_historical"), "1.0.0")
@@ -177,16 +163,6 @@ class ExplainOutputContractTests(RunFixture):
         self.assertEqual(
             historical["properties"]["explanation_format_version"]["const"], "1.0.0"
         )
-
-    def test_the_1_1_schema_covers_every_property_explain_emits(self):
-        run = self.build_run()
-        from modules.cli.explain_command import build_explanation
-        from modules.diagnostics import project_run
-        from validation.artifact_io.reader import open_run
-
-        payload = build_explanation(project_run(open_run(run)))
-        declared = set(load_schema("explain_output").get("properties", {}))
-        self.assertEqual(sorted(set(payload) - declared), [])
 
 
 class CompareOutputContractTests(RunFixture):
@@ -204,7 +180,7 @@ class CompareOutputContractTests(RunFixture):
         )
         with (
             patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             right = Path(run_benchmark(
                 [self.input], config, "offline", command_line_arguments=["test"]
@@ -324,6 +300,8 @@ class ActiveDerivedRegistryInvariantTests(unittest.TestCase):
     #: Registered names that are historical or unimplemented, with the reason.
     #: A name may only be here if it is NOT advertised as a current format.
     NON_ACTIVE = {
+        "explain_output_1_3_historical": "superseded by subject-aware 1.4",
+        "performance_profile_1_0_historical": "superseded by subject-aware 1.1",
         "explain_output_1_0_historical": "superseded by 1.1 (F-P3-2)",
         "explain_output_1_1_historical": (
             "superseded by 1.2, which adds the complexity-unavailable group "
@@ -369,6 +347,7 @@ class ActiveDerivedRegistryInvariantTests(unittest.TestCase):
         ),
         "compare_output_1_0_historical": "superseded by 1.1 (F-P3-8)",
         "reproduction_output_1_0_historical": "superseded by 1.1 (F-P3-9)",
+        "reproduction_output_1_1_historical": "superseded by execution-aware 1.2",
         "report_metadata_historical": "no producer exists (F-P3-7)",
     }
 
@@ -404,7 +383,7 @@ class ActiveDerivedRegistryInvariantTests(unittest.TestCase):
             # Any superseded derived output, not only the 1.0 ones: C5 retired
             # explain_output 1.1 and revision_diff 1.0, and a predicate that
             # hard-codes one version silently stops covering the next.
-            or ("_output_" in name and name.endswith("_historical"))
+            or (("_output_" in name or "_profile_" in name) and name.endswith("_historical"))
             or name == "report_metadata_historical"
         }
         self.assertEqual(

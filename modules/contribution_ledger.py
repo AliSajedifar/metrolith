@@ -8,7 +8,7 @@ that produced it.
 values it has already computed, using the shared ``derive_*`` functions. This
 module only chooses a container, writes it, and reconciles it.
 
-The row contract is fixed by ``contribution_row-1.5.schema.json`` and the
+The row contract is fixed by ``contribution_row-1.13.schema.json`` and the
 container choice may not change any field name, type, status semantic, or
 ordering rule (plan section 14.5).
 
@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from modules.ledger_storage import CONTAINER_PARTITIONED_CSV, CONTAINER_SINGLE_CSV, write_csv_ledger
 from modules.subject import subject_key_of
 from modules.core_metrics import (
     ENTITY_KEYS,
@@ -76,9 +77,6 @@ CONTRIBUTION_COLUMNS: tuple[str, ...] = (
 # cohort rather than with the repository under inspection. Measured evidence for
 # the choice is recorded in the container descriptor.
 SINGLE_FILE_ROW_THRESHOLD = 50_000
-
-CONTAINER_SINGLE_CSV = "single_csv"
-CONTAINER_PARTITIONED_CSV = "partitioned_csv"
 
 RECONCILIATION_NOT_EVALUABLE = "not_evaluable"
 RECONCILIATION_EXACT = "exact"
@@ -158,20 +156,11 @@ def build_rows(results: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     # also the comparison key, so an inserted row cannot cascade into unrelated
     # differences (plan section 15.2).
     rows.sort(key=lambda item: (
-        str(item.get("repository_url") or ""),
+        subject_key_of(item),
         str(item.get("relative_path") or ""),
         str(item.get("content_sha256") or ""),
     ))
     return rows
-
-
-def _cell(value: Any) -> str:
-    """Render one cell, keeping null distinct from zero and from empty."""
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "True" if value else "False"
-    return str(value)
 
 
 def write_ledger(
@@ -182,60 +171,11 @@ def write_ledger(
     ``writer`` is the caller's atomic CSV writer, so this module never chooses
     its own I/O path.
     """
-    ledger = ContributionLedger(list(rows))
-    container = ledger.container_format()
-    partitions: list[dict[str, Any]] = []
-
-    if container == CONTAINER_SINGLE_CSV:
-        writer(run_dir / "contributions.csv", list(CONTRIBUTION_COLUMNS),
-               [{name: _cell(row.get(name)) for name in CONTRIBUTION_COLUMNS}
-                for row in rows])
-        partitions.append({
-            "path": "contributions.csv",
-            "repository_url": None,
-            "row_count": len(rows),
-            "sha256": None,
-        })
-    else:
-        by_repository: dict[str, list[Mapping[str, Any]]] = {}
-        for row in rows:
-            by_repository.setdefault(str(row.get("repository_url") or ""), []).append(row)
-        for index, url in enumerate(sorted(by_repository)):
-            group = by_repository[url]
-            name = f"contributions/{index:05d}.csv"
-            writer(run_dir / name, list(CONTRIBUTION_COLUMNS),
-                   [{column: _cell(item.get(column)) for column in CONTRIBUTION_COLUMNS}
-                    for item in group])
-            partitions.append({
-                "path": name,
-                "repository_url": url,
-                "row_count": len(group),
-                "sha256": None,
-            })
-
-    descriptor = {
-        "container_format": container,
-        # 1.9.0: three complexity-state columns. `row_contract_version` is a
-        # generic semver pattern in the container schema, so the container
-        # document itself needs no new version.
-        "row_contract_version": "1.9.0",
-        "row_count": len(rows),
-        "compression": None,
-        "ordering": "repository_url, relative_path, content_sha256",
-        "partitions": partitions,
-        "selection_evidence": {
-            "single_file_row_threshold": SINGLE_FILE_ROW_THRESHOLD,
-            "observed_row_count": len(rows),
-            "decision": (
-                "row count is within the single-file threshold"
-                if container == CONTAINER_SINGLE_CSV
-                else "row count exceeds the single-file threshold; partitioned "
-                     "per repository so validating one repository does not "
-                     "require reading the whole cohort"
-            ),
-        },
-    }
-    return descriptor
+    return write_csv_ledger(
+        run_dir, rows, writer=writer, stem="contributions", columns=CONTRIBUTION_COLUMNS,
+        threshold=SINGLE_FILE_ROW_THRESHOLD, row_contract_version="1.13.0",
+        ordering="subject_key, relative_path, content_sha256",
+    )
 
 
 # -- reconciliation ---------------------------------------------------------
@@ -296,45 +236,33 @@ def reconcile_repository(
         rows_without_recorded_value=source_files_skipped,
     ))
 
-    # Rules 2 and 3. Raw components sum exactly unless the status is Failed.
-    for status_field, keys in (
-        ("loc_status", LOC_KEYS),
-        ("classes_structs_status", ("classes", "records", "structs")),
-        ("methods_functions_status",
+    # Rules 2, 3 and 6. Reuse each raw sum in the shared metric expressions.
+    # Missing entity measurements do not affect a file's LOC availability.
+    derived = []
+    for dimension, deriver, status_field, keys in (
+        ("lines_of_code", derive_lines_of_code, "loc_status", LOC_KEYS),
+        ("classes_structs", derive_classes_structs, "classes_structs_status",
+         ("classes", "records", "structs")),
+        ("methods_functions", derive_methods_functions, "methods_functions_status",
          ("module_functions", "class_methods", "receiver_methods")),
     ):
         status = aggregate.get(status_field)
+        components = {}
         for key in keys:
             total, skipped = _sum_contributions(row.get(key) for row in contributing)
+            components[key] = total
             found.append(_compare(
                 key, aggregate.get(key), total, status=status,
                 rows_without_recorded_value=skipped,
             ))
-
-    # Rule 6. Derived metrics are recomputed from stored raw components only for
-    # validation, using the shared Metric Contract expressions.
-    components = {}
-    skipped_by_key: dict[str, int] = {}
-    for key in (*LOC_KEYS, *ENTITY_KEYS):
-        components[key], skipped_by_key[key] = _sum_contributions(
-            row.get(key) for row in contributing
-        )
-    for dimension, deriver, status_field in (
-        ("lines_of_code", derive_lines_of_code, "loc_status"),
-        ("classes_structs", derive_classes_structs, "classes_structs_status"),
-        ("methods_functions", derive_methods_functions, "methods_functions_status"),
-    ):
-        status = aggregate.get(status_field)
-        try:
-            recomputed = deriver(components)
-        except TypeError:
-            recomputed = None
-        found.append(_compare(
-            dimension, aggregate.get(dimension), recomputed, status=status,
-            rows_without_recorded_value=max(skipped_by_key.values(), default=0),
+        required = ("code_lines",) if dimension == "lines_of_code" else keys
+        missing = sum(any(row.get(key) is None for key in required) for row in contributing)
+        derived.append(_compare(
+            dimension, aggregate.get(dimension), deriver(components), status=status,
+            rows_without_recorded_value=missing,
         ))
 
-    return found
+    return found + derived
 
 
 def _compare(
@@ -384,16 +312,17 @@ def reconcile_run(
     """Reconcile every repository. Returns a report, never raises on mismatch."""
     by_repository: dict[str, list[Mapping[str, Any]]] = {}
     for row in rows:
-        by_repository.setdefault(str(row.get("repository_url") or ""), []).append(row)
+        by_repository.setdefault(subject_key_of(row), []).append(row)
 
     per_repository: dict[str, list[dict[str, Any]]] = {}
     residuals = 0
     not_evaluable = 0
     exact = 0
     for result in results:
-        url = str(result.get("repository_url") or "")
-        found = reconcile_repository(result, by_repository.get(url, []))
-        per_repository[url] = [item.as_dict() for item in found]
+        subject = subject_key_of(result)
+        found = reconcile_repository(result, by_repository.get(subject, []))
+        label = subject if result.get("subject_key") else result.get("repository_url") or subject
+        per_repository[label] = [item.as_dict() for item in found]
         for item in found:
             if item.outcome == RECONCILIATION_RESIDUAL:
                 residuals += 1
@@ -402,41 +331,48 @@ def reconcile_run(
             else:
                 exact += 1
 
+    unmatched = sorted(by_repository.keys() - {subject_key_of(row) for row in results})
     return {
         "exact_count": exact,
         "residual_count": residuals,
         "not_evaluable_count": not_evaluable,
-        "reconciled": residuals == 0,
+        "reconciled": residuals == 0 and not unmatched,
+        "unmatched_subjects": unmatched,
         "per_repository": per_repository,
     }
 
 
 def join_to_inventory(
-    rows: Sequence[Mapping[str, Any]], inventories: Mapping[str, Mapping[str, Any]]
+    rows: Sequence[Mapping[str, Any]], inventories: Mapping[str, Mapping[str, Any]],
+    *, results: Sequence[Mapping[str, Any]] = (),
 ) -> list[str]:
     """Check rule 7: every row joins to exactly one inventory record.
 
     Join key is repository, relative path, and content hash.
     """
-    known: set[tuple[str, str, str]] = set()
-    for inventory in inventories.values():
-        url = str(inventory.get("repository_url") or "")
+    from collections import Counter
+    from modules.run_artifacts import artifact_slug
+
+    by_slug = {artifact_slug(result): subject_key_of(result) for result in results}
+    known: Counter[tuple[str, str, str]] = Counter()
+    for name, inventory in inventories.items():
+        subject = by_slug.get(Path(name).stem) or subject_key_of(inventory)
         for record in inventory.get("files", ()):
-            known.add((
-                url,
+            known[(
+                subject,
                 str(record.get("relative_path") or ""),
                 str(record.get("content_hash") or ""),
-            ))
+            )] += 1
 
     problems: list[str] = []
     for row in rows:
         key = (
-            str(row.get("repository_url") or ""),
+            subject_key_of(row),
             str(row.get("relative_path") or ""),
             str(row.get("content_sha256") or ""),
         )
-        if known and key not in known:
+        if known[key] != 1:
             problems.append(
-                f"contribution row {key[1]!r} in {key[0]} has no matching inventory record"
+                f"contribution row {key[1]!r} in {key[0]} has {known[key]} matching inventory records"
             )
     return problems

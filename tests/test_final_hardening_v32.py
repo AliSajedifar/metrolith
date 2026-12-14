@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import pipeline
 from modules.config import AnalysisConfig
@@ -76,6 +74,8 @@ class FinalHardeningV32Tests(unittest.TestCase):
         return root, RepositoryInventory(root, AnalysisConfig.from_env())
 
     def test_git_modes_classify_materialized_symlinks_and_submodules(self):
+        from validation.artifact_io.schema_store import validate_document
+
         _, inventory = self._git_inventory()
         internal = inventory.get("link.js")
         broken = inventory.get("missing.js")
@@ -97,6 +97,8 @@ class FinalHardeningV32Tests(unittest.TestCase):
         self.assertTrue(submodule.is_git_submodule)
         self.assertFalse(submodule.is_git_symlink)
         self.assertEqual(submodule.exclusion_reason, "git_submodule")
+        self.assertIsNone(submodule.size_bytes)
+        self.assertEqual(validate_document("file_inventory", inventory.to_dict(), "inventory"), [])
 
     def test_real_symlink_is_never_followed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -276,6 +278,12 @@ class FinalHardeningV32Tests(unittest.TestCase):
             ["run", "metrics", "--repo", "https://github.com/owner/project"]
         )
         self.assertEqual(repo_args.repo, "https://github.com/owner/project")
+        command = ["run", "metrics", "--repo", repo_args.repo, "--commit"]
+        self.assertEqual(parser.parse_args([*command, "A12BCEF"]).commit_sha, "a12bcef")
+        for invalid in ("HEAD", "   ", "a" * 41):
+            with self.subTest(commit=invalid), self.assertRaises(SystemExit) as caught:
+                parser.parse_args([*command, invalid])
+            self.assertEqual(caught.exception.code, 2)
         with self.assertRaises(SystemExit):
             parser.parse_args(
                 [
@@ -388,21 +396,6 @@ class FinalHardeningV32Tests(unittest.TestCase):
             {spec.expected_language for spec in rows},
             {"Java", "JavaScript", "Python", "Go"},
         )
-
-    def test_version_contract_for_hardening_release(self):
-        from modules.config import (
-            ARTIFACT_SCHEMA_VERSION,
-            INVENTORY_SCHEMA_VERSION,
-            METRIC_CONTRACT_VERSION,
-            PROGRAM_VERSION,
-        )
-
-        config = AnalysisConfig.from_env()
-        self.assertEqual(PROGRAM_VERSION, "4.0.1")
-        self.assertEqual(METRIC_CONTRACT_VERSION, "3.0.0")
-        self.assertEqual(config.exclusion_policy_version, "1.5.0")
-        self.assertEqual(INVENTORY_SCHEMA_VERSION, "1.7.0")
-        self.assertEqual(ARTIFACT_SCHEMA_VERSION, "1.12.0")
 
 
 if __name__ == "__main__":

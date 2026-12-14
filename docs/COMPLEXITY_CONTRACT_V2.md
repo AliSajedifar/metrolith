@@ -151,16 +151,22 @@ Absent is not null, and null is not zero.
 
 ### 12.8 Measurement state
 
-`cognitive_measurement_state`, per repository and per run, over a closed
-vocabulary: `measured` · `partial` · `failed` · `not_applicable`. Its **absence**
-means the run predates Artifact Schema 1.10.0 and is not the same fact as
-`failed`.
+In `analysis.json` each repository's `metrics.complexity` records
+`cognitive_measurement_state` as `measured`, `partial`, `failed` or
+`not_applicable`. These correspond to `complete`, `partial`, `failed` and
+`not_applicable` structural measurements. Historical Runs before Artifact
+Schema 1.10.0 lack the cognitive field. Its absence cannot establish failure.
+
+In `run_status.json` the run-level field uses the same two states as
+`complexity_measurement_state`. It is `measured` when at least one subject
+is measurable, including partially measured subjects. It is `unavailable`
+otherwise. Read individual repository states to assess coverage.
 
 ### 12.9 Completeness
 
-A native 1.10 run whose `cognitive_measurement_state` is `measured` or `partial`
-**must** carry the callable artifact family, and its persisted rows must
-reconcile. The check reads the staged and written **bytes** through the strict
+A native 1.10 or later Run with any `measured` or `partial` repository
+**must** carry the callable artifact family. Its persisted rows must
+reconcile per subject. The check reads the staged and written **bytes** through the strict
 reader — never producer memory — and runs as its own finalization layer, after
 structural validation and before the manifest, with `run_status.json` committed
 last.
@@ -175,12 +181,13 @@ Every 1.0.0 invariant is carried forward. Added:
    non-null; a measured callable always has a value, and `0` is a value.
 4. `cognitive_measurement_state ∈ {measured, partial}` ⇒ the callable artifact
    family exists and reconciles.
-5. A genuinely empty scope is `not_applicable` with no rows — never `measured`
-   with zero rows.
+5. A scope without supported source is `not_applicable`. A completely
+   measured source containing only module-level constants can have
+   `measured` status and zero callable rows. Its ledger still has a header.
 
 ### 12.11 What 2.0.0 does not add
 
 The original 2.0.0 metric definition did not itself add aggregates, report
-sections, diff dimensions, Policy rules or thresholds. Metrolith 4.0.0 also
-provides integrations described in [USAGE](USAGE.md); their separate contracts
+sections, diff dimensions, Policy rules or thresholds. Metrolith 4.0.x and 4.1.0
+provide integrations described in [USAGE](USAGE.md). Their separate contracts
 do not change the metric and state definitions in this document.

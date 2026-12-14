@@ -42,7 +42,7 @@ class GitWhitespacePolicyTests(unittest.TestCase):
             with self.subTest(case=label), tempfile.TemporaryDirectory(prefix="git-whitespace-") as directory:
                 fixture = Path(directory)
 
-                def git(*arguments, check=True):
+                def git(*arguments, check=True, fixture=fixture):
                     return subprocess.run(
                         ["git", *arguments], cwd=fixture, env=environment,
                         check=check, capture_output=True,
@@ -53,7 +53,7 @@ class GitWhitespacePolicyTests(unittest.TestCase):
                         "-c", "user.email=whitespace-test@example.invalid",
                         "commit", "--quiet", "-m", "Synthetic fixture")
 
-                def check_diff(stage, *arguments):
+                def check_diff(stage, *arguments, label=label, diagnostic=diagnostic):
                     checked = git("diff", "--check", *arguments, check=False)
                     output = (checked.stdout + checked.stderr).decode("utf-8", errors="replace")
                     print(f"{label}/{stage}: exit={checked.returncode} {output.strip()}", flush=True)

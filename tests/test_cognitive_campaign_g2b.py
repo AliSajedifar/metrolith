@@ -19,11 +19,12 @@ import ast as python_ast
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from modules.callable_analysis import analyze_callables
 from modules.core_metrics import ParserRegistry
 from validation.differential import cognitive_adjudication as adjudication
-from validation.differential import cognitive_campaign, cognitive_layer2
+from validation.differential import cognitive_campaign
 
 REDUCTIONS = (
     Path(__file__).resolve().parents[1]
@@ -356,15 +357,22 @@ class CampaignScopeTests(unittest.TestCase):
     def test_a_pre_1_10_run_is_refused_rather_than_compared(self):
         """A 1.9 document has no cognitive column, so comparing against it
         yields an all-null table that reads exactly like a clean result."""
-        c4 = Path(os.environ.get("ARCHLENS_DIFFVAL_REFS", ".metrolith-reference")) / 'l2c4/layer2-go-shop'
-        if not (c4 / "latest_run.json").is_file():
-            self.skipTest("the C4 evidence root is not present on this host")
-        with self.assertRaises(cognitive_campaign.RunUnusable):
-            cognitive_campaign.archlens_callables(
-                cognitive_campaign.latest_run(c4)
+        with patch.object(cognitive_campaign, "_view") as open_view:
+            view = open_view.return_value
+            view.has_callable_artifact = True
+            view.declared_artifact_schema = "1.9.0"
+            with self.assertRaisesRegex(cognitive_campaign.RunUnusable, "NO cognitive column"):
+                cognitive_campaign.archlens_callables(Path("old"))
+            view.stream_callables.assert_not_called()
+            view.declared_artifact_schema = "1.10.0"
+            view.stream_callables.return_value = [{"cognitive_complexity": 0}]
+            self.assertEqual(
+                cognitive_campaign.archlens_callables(Path("new")), [{"cognitive_complexity": 0}]
             )
-
-
+        c4 = Path(os.environ.get("ARCHLENS_DIFFVAL_REFS", ".metrolith-reference")) / 'l2c4/layer2-go-shop'
+        if (c4 / "latest_run.json").is_file():
+            with self.assertRaises(cognitive_campaign.RunUnusable):
+                cognitive_campaign.archlens_callables(cognitive_campaign.latest_run(c4))
 
 
 if __name__ == "__main__":

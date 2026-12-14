@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
-from modules.syntax_predicates import _node_text
 
 from .cognitive import (
     BOOLEAN_OPERATORS,

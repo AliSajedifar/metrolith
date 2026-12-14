@@ -147,10 +147,11 @@ def go_entities(files: Sequence[Path]) -> dict[str, Any]:
             **os.environ,
             "GOFLAGS": "-mod=mod",
             "GOPROXY": "off",
+            "GOTOOLCHAIN": "local",
             "GOCACHE": str(workspace / "gocache"),
             "GOPATH": str(workspace / "gopath"),
         }
-        binary = workspace / "reference.exe"
+        binary = workspace / environment.executable_name("reference")
         build = subprocess.run(
             [str(tool.executable), "build", "-o", str(binary), "."],
             cwd=str(workspace), capture_output=True, text=True,

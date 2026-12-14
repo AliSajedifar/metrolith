@@ -16,6 +16,7 @@ independent semantic validator.
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -25,11 +26,13 @@ from archlens_json import (
     decode_utf8,
     dumps_strict,
     load_file,
+    loads_bytes as parse_bytes,
     loads_text,
     read_bounded_bytes,
 )
 
 from .errors import StructuralErrorCode, raise_structural
+from .streams import iter_text_lines
 
 
 _ERROR_CODES: dict[str, StructuralErrorCode] = {
@@ -51,14 +54,23 @@ _ERROR_CODES: dict[str, StructuralErrorCode] = {
 }
 
 
-def _translate(error: StrictJsonError, artifact: str) -> None:
+def _translate(error: StrictJsonError, artifact: str, *, line: int | None = None) -> None:
+    location = error.location
+    detail = error.detail
+    if line is not None:
+        detail = {**detail, "line": line}
+        location = f"line {line}"
+        if "column" in detail:
+            location += f", column {detail['column']}"
+        elif error.location:
+            location += f", {error.location}"
     raise_structural(
         _ERROR_CODES.get(error.code, StructuralErrorCode.JSON_MALFORMED),
         artifact,
         error.message,
-        location=error.location,
+        location=location,
         strict_json_code=error.code,
-        **error.detail,
+        **detail,
     )
 
 
@@ -79,6 +91,15 @@ def loads(text: str, artifact: str, *, expect: type | tuple[type, ...] = dict) -
         return loads_text(
             text, source=artifact, limits=ARTIFACT_JSON_LIMITS, expect=expect
         )
+    except StrictJsonError as error:
+        _translate(error, artifact)
+        raise  # pragma: no cover
+
+
+def loads_bytes(data: bytes, artifact: str, *, expect: type | tuple[type, ...] = dict) -> Any:
+    """Check encoding once while preserving the original bytes for evidence hashes."""
+    try:
+        return parse_bytes(data, source=artifact, limits=ARTIFACT_JSON_LIMITS, expect=expect)
     except StrictJsonError as error:
         _translate(error, artifact)
         raise  # pragma: no cover
@@ -108,7 +129,8 @@ def load_document(
 
 
 def iter_json_lines(
-    path: Path, artifact: str, *, max_rows: int | None = None
+    path: Path, artifact: str, *, max_rows: int | None = None,
+    max_bytes: int = ARTIFACT_JSON_LIMITS.max_bytes,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     """Stream a JSON Lines artifact, yielding ``(line_number, object)``.
 
@@ -116,29 +138,29 @@ def iter_json_lines(
     large cohorts. Blank lines are skipped; a trailing newline is normal and is
     not an error. Every non-blank line must be a JSON object.
     """
-    text = decode_text(read_bytes(path, artifact), artifact)
-    count = 0
-    for number, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            continue
-        count += 1
-        if max_rows is not None and count > max_rows:
-            raise_structural(
-                StructuralErrorCode.ROW_COUNT_EXCEEDED, artifact,
-                f"event count exceeds the {max_rows} row bound",
-                location=f"line {number}", max_rows=max_rows,
-            )
-        try:
-            value = loads_text(
-                line,
-                source=f"{artifact}:{number}",
-                limits=ARTIFACT_JSON_LIMITS,
-                expect=dict,
-            )
-        except StrictJsonError as error:
-            _translate(error, artifact)
-            raise  # pragma: no cover
-        yield number, value
+    with closing(iter_text_lines(path, artifact, max_bytes)) as lines:
+        count = 0
+        for number, line in enumerate(lines, start=1):
+            if not line.strip(" \t\r\n"):
+                continue
+            count += 1
+            if max_rows is not None and count > max_rows:
+                raise_structural(
+                    StructuralErrorCode.ROW_COUNT_EXCEEDED, artifact,
+                    f"event count exceeds the {max_rows} row bound",
+                    location=f"line {number}", max_rows=max_rows,
+                )
+            try:
+                value = loads_text(
+                    line,
+                    source=f"{artifact}:{number}",
+                    limits=ARTIFACT_JSON_LIMITS,
+                    expect=dict,
+                )
+            except StrictJsonError as error:
+                _translate(error, artifact, line=number)
+                raise  # pragma: no cover
+            yield number, value
 
 
 def dumps_canonical(value: Any) -> str:

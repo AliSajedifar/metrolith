@@ -886,8 +886,9 @@ def validate_duplication_document(document: Mapping[str, Any]) -> None:
     source = _require_keys(root["source"], _SOURCE_KEYS, "source")
     if not isinstance(source["mode"], str) or not source["mode"]:
         raise DuplicationOutputError("source.mode must be non-empty text")
-    if source["resolved_revision"] is not None and not re.fullmatch(
-        r"[0-9a-f]{40}", str(source["resolved_revision"])
+    revision = source["resolved_revision"]
+    if revision is not None and (
+        not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision)
     ):
         raise DuplicationOutputError("source.resolved_revision must be a full Git SHA")
     if not isinstance(source["tracked_only"], bool):

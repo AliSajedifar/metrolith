@@ -7,19 +7,31 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from modules import changed_code, hotspots
+from modules import backtest, changed_code, evolution, hotspots, lineage, sensitivity
 from modules.config import PROGRAM_VERSION
 from modules.duplication import output as duplication_output
 from modules.policy.document_v2 import POLICY_DOCUMENT_V2_FORMAT_VERSION
 from modules.standalone_contracts import (
+    BACKTEST_CONTRACT_VERSION,
+    BACKTEST_FORMAT,
+    BACKTEST_FORMAT_VERSION,
     CHANGED_CODE_FORMAT,
     CHANGED_CODE_FORMAT_VERSION,
+    EVOLUTION_FORMAT,
+    EVOLUTION_FORMAT_VERSION,
+    EVOLUTION_MATCHING_VERSION,
     DUPLICATION_CONTRACT_VERSION,
     DUPLICATION_FORMAT,
     DUPLICATION_FORMAT_VERSION,
     EXACT_VERSION_COMPATIBILITY,
     HOTSPOT_FORMAT,
     HOTSPOT_FORMAT_VERSION,
+    LINEAGE_CONTRACT_VERSION,
+    LINEAGE_FORMAT,
+    LINEAGE_FORMAT_VERSION,
+    SENSITIVITY_CONTRACT_VERSION,
+    SENSITIVITY_FORMAT,
+    SENSITIVITY_FORMAT_VERSION,
     STANDALONE_CONTRACTS,
     StandaloneContract,
     StandaloneContractError,
@@ -36,10 +48,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class StandaloneContractRegistryTests(unittest.TestCase):
-    def test_registry_has_the_three_active_standalone_surfaces(self):
+    def test_registry_has_the_seven_active_standalone_surfaces(self):
         self.assertEqual(
             set(STANDALONE_CONTRACTS),
-            {CHANGED_CODE_FORMAT, DUPLICATION_FORMAT, HOTSPOT_FORMAT},
+            {CHANGED_CODE_FORMAT, DUPLICATION_FORMAT, HOTSPOT_FORMAT, EVOLUTION_FORMAT, SENSITIVITY_FORMAT,
+             BACKTEST_FORMAT, LINEAGE_FORMAT},
         )
         for contract in STANDALONE_CONTRACTS.values():
             self.assertEqual(contract.compatibility_policy, EXACT_VERSION_COMPATIBILITY)
@@ -48,6 +61,22 @@ class StandaloneContractRegistryTests(unittest.TestCase):
         self.assertEqual(
             (changed_code.FORMAT, changed_code.FORMAT_VERSION),
             (CHANGED_CODE_FORMAT, CHANGED_CODE_FORMAT_VERSION),
+        )
+        self.assertEqual(
+            (evolution.FORMAT, evolution.FORMAT_VERSION, evolution.MATCHING_CONTRACT_VERSION),
+            (EVOLUTION_FORMAT, EVOLUTION_FORMAT_VERSION, EVOLUTION_MATCHING_VERSION),
+        )
+        self.assertEqual(
+            (sensitivity.FORMAT, sensitivity.FORMAT_VERSION, sensitivity.CONTRACT_VERSION),
+            (SENSITIVITY_FORMAT, SENSITIVITY_FORMAT_VERSION, SENSITIVITY_CONTRACT_VERSION),
+        )
+        self.assertEqual(
+            (backtest.FORMAT, backtest.FORMAT_VERSION, backtest.CONTRACT_VERSION),
+            (BACKTEST_FORMAT, BACKTEST_FORMAT_VERSION, BACKTEST_CONTRACT_VERSION),
+        )
+        self.assertEqual(
+            (lineage.FORMAT, lineage.FORMAT_VERSION, lineage.CONTRACT_VERSION),
+            (LINEAGE_FORMAT, LINEAGE_FORMAT_VERSION, LINEAGE_CONTRACT_VERSION),
         )
         self.assertEqual(
             (
@@ -67,6 +96,22 @@ class StandaloneContractRegistryTests(unittest.TestCase):
         )
 
         forbidden_assignments = {
+            "modules/sensitivity/__init__.py": {"FORMAT", "FORMAT_VERSION", "CONTRACT_VERSION"},
+            "modules/backtest/__init__.py": {"FORMAT", "FORMAT_VERSION", "CONTRACT_VERSION"},
+            "modules/lineage/__init__.py": {"FORMAT", "FORMAT_VERSION", "CONTRACT_VERSION"},
+            "modules/lineage/analysis.py": {
+                "LINEAGE_FORMAT", "LINEAGE_FORMAT_VERSION", "LINEAGE_CONTRACT_VERSION",
+            },
+            "modules/backtest/analysis.py": {
+                "BACKTEST_FORMAT", "BACKTEST_FORMAT_VERSION", "BACKTEST_CONTRACT_VERSION",
+            },
+            "modules/sensitivity/analysis.py": {
+                "SENSITIVITY_FORMAT", "SENSITIVITY_FORMAT_VERSION", "SENSITIVITY_CONTRACT_VERSION",
+            },
+            "modules/evolution/__init__.py": {"FORMAT", "FORMAT_VERSION", "MATCHING_CONTRACT_VERSION"},
+            "modules/evolution/analysis.py": {
+                "EVOLUTION_FORMAT", "EVOLUTION_FORMAT_VERSION", "EVOLUTION_MATCHING_VERSION",
+            },
             "modules/changed_code.py": {"FORMAT", "FORMAT_VERSION"},
             "modules/duplication/output.py": {
                 "DUPLICATION_FORMAT",
@@ -90,6 +135,22 @@ class StandaloneContractRegistryTests(unittest.TestCase):
         self.assertIs(
             resolve_validator(CHANGED_CODE_FORMAT, CHANGED_CODE_FORMAT_VERSION),
             changed_code.validate_document,
+        )
+        self.assertIs(
+            resolve_validator(EVOLUTION_FORMAT, EVOLUTION_FORMAT_VERSION),
+            evolution.validate_document,
+        )
+        self.assertIs(
+            resolve_validator(SENSITIVITY_FORMAT, SENSITIVITY_FORMAT_VERSION),
+            sensitivity.validate_document,
+        )
+        self.assertIs(
+            resolve_validator(BACKTEST_FORMAT, BACKTEST_FORMAT_VERSION),
+            backtest.validate_document,
+        )
+        self.assertIs(
+            resolve_validator(LINEAGE_FORMAT, LINEAGE_FORMAT_VERSION),
+            lineage.validate_document,
         )
         self.assertIs(
             resolve_validator(DUPLICATION_FORMAT, DUPLICATION_FORMAT_VERSION),
@@ -132,7 +193,7 @@ class StandaloneContractRegistryTests(unittest.TestCase):
         from tools.release_verify import ReleaseVerifier
 
         detail = ReleaseVerifier(ROOT).verify_standalone_contracts()
-        self.assertEqual(detail["contract_count"], 3)
+        self.assertEqual(detail["contract_count"], len(STANDALONE_CONTRACTS))
         self.assertEqual(detail["contracts"], rows)
 
 
@@ -145,6 +206,10 @@ class FinalCliSurfaceTests(unittest.TestCase):
         "hotspots": (0, 1, 2, 3),
         "duplication": (0, 1, 2),
         "changed": (0, 1, 2, 3),
+        "evolution": (0, 1, 2, 3),
+        "sensitivity": (0, 1, 2, 3),
+        "backtest": (0, 1, 2, 3),
+        "lineage": (0, 1, 2, 3),
         "doctor": (0, 1, 2),
         "validate": (0, 1, 2),
         "report": (0, 1, 2, 3),

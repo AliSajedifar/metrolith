@@ -462,12 +462,20 @@ Records are written as a `callables` artifact family — `callables.csv`, or
 `callables/NNNNN.csv` partitions with `callables/container.json` above the
 partition threshold — mirroring the per-file contribution ledger.
 
-**Completeness invariant.** For a run declaring Artifact Schema 1.9.0 or later:
-if any repository has `complexity_status` of `complete` or `partial`, the
-callable artifact family **must** be present and its row count must reconcile
-with `callable_count`. Absence is permitted **only** when every repository is
-`failed` or `not_applicable` **and** each carries a non-null
-`complexity_unavailable_reason`.
+**Completeness invariant.** In Artifact Schema 1.9.0 and later, any repository
+with `metrics.complexity.status` of `complete` or `partial` requires the callable
+artifact family. Its per-subject row count must reconcile with the declared
+`callable_count`. An evaluated source with zero callables still requires a
+header and a declared count of zero.
+
+The family may be absent only when every repository has a `failed` or
+`not_applicable` measurement and a typed reason. File-level failures and
+empty supported scopes use `metrics.complexity.unavailable_reason`. If a
+repository failed before measurement, the development writer records
+`metrics.complexity_unavailable_reason` as `acquisition_failure` or
+`repository_analysis_failed`. In this case the file-level reason is null,
+the complexity summary carries no measured totals, and both file and
+callable observations are empty.
 
 The invariant is checked against **exact bytes**: the staged candidate terminal
 documents and the written authoritative artifacts, read back from disk through

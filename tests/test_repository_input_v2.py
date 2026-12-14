@@ -59,6 +59,11 @@ class CanonicalRepositoryInputTests(unittest.TestCase):
         self.assertIn(":2:", str(caught.exception))
         self.assertIn(":3:", str(caught.exception))
 
+    def test_trailing_fields_and_unclosed_quotes_are_never_silently_discarded(self):
+        for value in ("https://github.com/acme/app,wrong", '"https://github.com/acme/app'):
+            with self.subTest(row=value), self.assertRaises(InputValidationError):
+                load_repositories_csv(self._path("url\n" + value + "\n"))
+
     def test_exact_duplicates_are_safely_deduplicated(self):
         row = "https://github.com/acme/app,monolith,Python,,true,same\n"
         path = self._path(HEADER + row + row)

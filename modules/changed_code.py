@@ -19,6 +19,7 @@ from modules.callable_ledger import AGGREGATE_FIELDS, aggregate_rows
 from modules.config import PROGRAM_VERSION
 from modules.git_change_extractor import GitChangeSet, GitFileChange, GitHunk
 from modules.revision_source import AnalyzedRevision, AnalyzedRevisionPair
+from validation.artifact_io.names import artifact_slug
 from modules.standalone_contracts import (
     CHANGED_CODE_FORMAT as FORMAT,
     CHANGED_CODE_FORMAT_VERSION as FORMAT_VERSION,
@@ -68,7 +69,7 @@ def _subject_rows(side: AnalyzedRevision, rows: Iterable[Mapping[str, Any]]):
 
 def _inventory_by_path(side: AnalyzedRevision) -> dict[str, Mapping[str, Any]] | None:
     repository = side.repository
-    slug = f"{repository.get('repository_owner')}__{repository.get('repository_name')}"
+    slug = artifact_slug(repository)
     document = side.view.inventories.get(f"file_inventory/{slug}.json")
     if document is None:
         return None

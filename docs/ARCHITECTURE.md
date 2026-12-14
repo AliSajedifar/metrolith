@@ -47,8 +47,94 @@ flowchart LR
    [presentation](../modules/presentation.py) and [Dossier](../modules/dossier.py)
    create derived views. [Policy](../modules/policy/) and [Ratchet](../modules/ratchet/)
    admit matching evidence before evaluating user-selected rules. Optional
-   [duplication](../modules/duplication/), [Hotspots](../modules/hotspots.py) and
-   [Changed Code](../modules/changed_code.py) have separate evidence contracts.
+   [duplication](../modules/duplication/), [Hotspots](../modules/hotspots.py),
+   [Changed Code](../modules/changed_code.py) and [function evolution](../modules/evolution/)
+   have separate evidence contracts.
+
+## Function evolution
+
+[Revision resolution](../modules/revision_source.py) pins the two local commits
+and optionally enumerates their first-parent chain. The [Git extractor](../modules/git_change_extractor.py)
+identifies changes between each pair of trees. Evolution uses entire file
+populations and skips per-file hunk extraction. For `--all-files`, the
+[planner](../modules/evolution/analysis.py) enumerates the base source tree once
+and updates that inventory with each diff. The ordinary metrics pipeline
+produces one finalized Run per distinct commit.
+
+[Evidence loading](../modules/evolution/evidence.py) checks file contributions
+and callable ledgers against the requested SHA. [Body indexing](../modules/evolution/bodies.py)
+can add syntax evidence from matching Git bytes. The [matcher](../modules/evolution/matching.py)
+sees only symbol and syntax evidence. [Comparison](../modules/evolution/comparison.py)
+then joins the measurements, accounts for unmatched populations and connects
+the pairs into trajectories. The [validator](../modules/evolution/validation.py)
+replays deterministic matches and reconciles the derived document before
+rendering. The [CSV export](../modules/evolution/table.py) and
+[HTML report](../modules/evolution/html.py) share the same trajectory points
+and filters. [Function evolution](FUNCTION_EVOLUTION.md) specifies these rules.
+
+## Metric sensitivity
+
+The [command](../modules/cli/sensitivity_command.py) reuses the evolution
+measurement path or opens a [single snapshot](../modules/sensitivity/snapshot.py).
+The latter checks the callable and contribution ledgers against the selected
+repository's persisted analysis. [Population selection](../modules/sensitivity/population.py)
+fixes the observation IDs for all metrics within a step and language group.
+The [statistical routines](../modules/sensitivity/statistics.py) operate only on
+these IDs and integer measurements. They never influence matching.
+
+The [analysis and validator](../modules/sensitivity/analysis.py) regenerate
+rank intervals, overlap bounds and paired decisions from embedded evidence.
+[Review projections](../modules/sensitivity/review.py) apply search and display
+filters after ranking. [Metric sensitivity](METRIC_SENSITIVITY.md) specifies
+the statistical definitions, null states and replay contract.
+
+## Budget-aware temporal backtesting
+
+The [command](../modules/cli/backtest_command.py) takes one local Git root or
+one offline document. The [Git reader](../modules/backtest/history.py) checks
+first-parent changes against the starting tree and verifies the reconstructed
+final tree. The [measurement pass](../modules/backtest/measurement.py) supplies
+immutable blob bytes to the inventory, core metrics and Evolution body
+fingerprinter. A path, file kind, object ID and JavaScript dialect context identify
+a file version within one measurement pass. The [importer](../modules/backtest/evidence.py)
+can reconstruct a history from all-files Evolution evidence.
+
+[Population selection](../modules/backtest/population.py) applies the Evolution
+matcher to adjacent snapshots and looks backwards from each cutoff.
+The [budget selector](../modules/backtest/budgets.py) receives only scores,
+sizes, settings and a cutoff key. It uses Sensitivity's tie boundaries for
+count budgets. The [analysis](../modules/backtest/analysis.py) hashes the
+decisions before following each candidate to the first body edit or gap.
+Shared tie orders preserve the covariance in paired simulation errors.
+Replay regenerates the windows and summary from the embedded source.
+[Tables](../modules/backtest/table.py) and the [offline report](../modules/backtest/html.py)
+filter the resulting detail rows. The [guide](TEMPORAL_BACKTESTING.md)
+defines costs, outcome bounds, sampling and the limits of interpretation.
+
+## Refactoring-aware complexity redistribution
+
+The [Lineage command](../modules/cli/lineage_command.py) reuses the Backtest
+Git reader, callable measurements and Evolution's exact correspondence rules.
+[Measurement](../modules/lineage/measurement.py) can compare older complete
+histories with the local objects before opening a second, bounded syntax pass.
+[Adapters](../modules/lineage/events.py) retain declaration locators and raw
+input digests. [Site evidence](../modules/lineage/sites.py) records syntax
+hashes, source positions and call-name hashes only for requested declarations.
+
+[Binding](../modules/lineage/bindings.py) separates one-to-one identity from
+explicit many-to-many relations. Connected components are confined to an
+adjacent parent and child. [Accounting](../modules/lineage/accounting.py)
+deduplicates members and reconciles each side to the measured CC increments.
+[Agreement](../modules/lineage/agreement.py) compares independent signals to
+the supplied review votes. [Ranking](../modules/lineage/ranking.py) uses the
+Sensitivity tie bands under both observed and fixed competitor populations.
+
+[Review](../modules/lineage/review.py) receives the cutoff frame and earlier
+links. It prices each set of inspected functions, saves its order and keeps
+unpaid exposure separate. Only after the decision hash is fixed does the
+outcome pass follow later links. [Replay](../modules/lineage/analysis.py)
+reconstructs the results from the embedded source. The [guide](COMPLEXITY_REDISTRIBUTION.md)
+defines the evidence and its limits.
 
 ## Boundaries that matter
 

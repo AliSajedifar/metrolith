@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import platform
-import re
 import subprocess
 import sys
 import threading
@@ -27,7 +26,7 @@ from modules.acquisition import (
 )
 from modules.classify import classify_application
 from modules import preflight
-from modules.subject import subject_key_of
+from modules.subject import SubjectIdentity, subject_key_of
 from modules.config import (
     GIT_CHECKOUT_CONFIGURATION,
     COMPLEXITY_CONTRACT_VERSION,
@@ -42,7 +41,6 @@ from modules.core_metrics import (
     ParserRegistry,
     compatibility_static_result,
     compute_repository_metrics,
-    validate_parser_initialization,
 )
 from modules.coverage import compute_coverage
 from modules.db_analysis import detect_db_schema
@@ -55,11 +53,11 @@ from modules.message_brokers import detect_message_brokers
 from modules.metric_warnings import assess_metric_warnings, detect_framework_markers
 from modules.repository_input import (
     RepositorySpec,
-    input_sha256,
     load_legacy_txt,
     load_repositories_csv,
+    normalize_remote_commit,
 )
-from modules.run_artifacts import RunArtifacts, utc_now
+from modules.run_artifacts import RunArtifacts, artifact_slug, utc_now
 
 
 _STATUS_RANK = {
@@ -147,42 +145,6 @@ def derive_repository_diagnostics(result: dict[str, Any]) -> dict[str, str]:
 
 
 
-def _identity(spec):
-    """Resolve the Artifact 1.7 subject identity for one spec.
-
-    Cached per spec so repeated reads during result construction cannot produce
-    two different keys for the same subject.
-    """
-    from modules.subject import resolve_subject_identity
-    from modules.vocabularies import SourceMode
-
-    cached = getattr(spec, "_resolved_identity", None)
-    if cached is not None:
-        return cached
-
-    if getattr(spec, "is_local", False):
-        from modules.local_source import classify_local_source
-
-        mode = classify_local_source(Path(spec.local_path), revision=spec.revision)
-        identity = resolve_subject_identity(
-            source_mode=mode,
-            explicit_subject_key=spec.subject_key,
-            repository_url=spec.url or None,
-            local_path=Path(spec.local_path),
-        )
-    else:
-        identity = resolve_subject_identity(
-            source_mode=SourceMode.REMOTE_GIT_REVISION,
-            explicit_subject_key=getattr(spec, "subject_key", None),
-            repository_url=spec.url,
-        )
-    try:
-        object.__setattr__(spec, "_resolved_identity", identity)
-    except Exception:  # pragma: no cover - slots dataclass
-        pass
-    return identity
-
-
 @contextmanager
 def _acquire_for(spec, config, mode, progress):
     """Route to local or remote acquisition, yielding the same shape.
@@ -237,7 +199,9 @@ def discover_required_capabilities(
     return required
 
 
-def _failed_metrics() -> dict[str, Any]:
+def _failed_metrics(reason: str = "repository_analysis_failed") -> dict[str, Any]:
+    from modules.callable_ledger import empty_aggregate
+
     fields = {
         "code_lines": None,
         "comment_lines": None,
@@ -267,6 +231,20 @@ def _failed_metrics() -> dict[str, Any]:
     }
     return {
         "metric_contract_version": METRIC_CONTRACT_VERSION,
+        # A failed acquisition or a failed analysis before measurement has
+        # no file-level parser outcome. Record the upstream cause separately
+        # from the closed vocabulary of per-file measurement reasons.
+        "complexity_unavailable_reason": reason,
+        "complexity": {
+            "complexity_contract_version": COMPLEXITY_CONTRACT_VERSION,
+            "status": "failed",
+            "cognitive_measurement_state": "failed",
+            "unavailable_reason": None,
+            "aggregate": empty_aggregate(),
+            "by_language": {},
+        },
+        "callable_records": [],
+        "file_contributions": [],
         "aggregate": dict(fields),
         "by_language": {
             language.lower(): {
@@ -381,12 +359,14 @@ def _progress(
     message: str,
     repository_url: str | None = None,
     repository_name: str | None = None,
+    *,
+    subject_key: str | None = None,
 ) -> None:
     if repository_name:
         _terminal(config, f"[{repository_name}] [{module}] {message}")
     else:
         _terminal(config, f"[{module}] {message}")
-    logger.log("INFO", module, message, repository_url=repository_url)
+    logger.log("INFO", module, message, repository_url=repository_url, subject_key=subject_key)
 
 
 def _call_with_heartbeat(
@@ -500,8 +480,26 @@ def _optional_module(
         )
 
 
+def _artifact_name_indices(
+    specs: list[RepositorySpec], identities: list[SubjectIdentity],
+) -> dict[str, int]:
+    """Reserve distinct filenames before concurrent workers write checkpoints."""
+    groups: dict[str, list[str]] = {}
+    for spec, identity in zip(specs, identities, strict=True):
+        slug = artifact_slug({
+            "repository_owner": spec.owner, "repository_name": spec.repository_name,
+        })
+        groups.setdefault(slug.casefold(), []).append(identity.subject_key)
+    return {
+        subject: index
+        for subjects in groups.values() if len(subjects) > 1
+        for index, subject in enumerate(sorted(subjects), start=1)
+    }
+
+
 def _analyze_spec(
     spec: RepositorySpec,
+    identity: SubjectIdentity,
     config: AnalysisConfig,
     mode: str,
     logger,
@@ -510,6 +508,7 @@ def _analyze_spec(
     fail_fast: bool = False,
     execution_mode: str = "metrics",
     checkpoint_writer: Callable[[dict[str, Any], str], None] | None = None,
+    artifact_name_index: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     repository_started_at = utc_now()
     repository_started_clock = time.perf_counter()
@@ -530,11 +529,11 @@ def _analyze_spec(
         # Artifact 1.7 identity model. `subject_key` is the logical join key;
         # `repository_url` is a nullable source locator and is no longer the
         # hidden primary key.
-        "subject_key": _identity(spec).subject_key,
-        "subject_key_basis": _identity(spec).subject_key_basis.value,
-        "subject_key_portable": _identity(spec).portable,
-        "source_mode": _identity(spec).source_mode.value,
-        "repository_url": _identity(spec).repository_url,
+        "subject_key": identity.subject_key,
+        "subject_key_basis": identity.subject_key_basis.value,
+        "subject_key_portable": identity.portable,
+        "source_mode": identity.source_mode.value,
+        "repository_url": identity.repository_url,
         "repository_owner": spec.owner,
         "repository_name": spec.repository_name,
         "architecture_type": spec.architecture_type,
@@ -577,14 +576,17 @@ def _analyze_spec(
         },
         "errors": [],
     }
+    if artifact_name_index is not None:
+        result["artifact_name_index"] = artifact_name_index
     acquisition_started = time.perf_counter()
     _progress(
         config,
         logger,
         "acquisition",
         "Repository acquisition started",
-        spec.url,
+        identity.repository_url,
         spec.repository_name,
+        subject_key=identity.subject_key,
     )
 
     def acquisition_progress(message: str) -> None:
@@ -1044,8 +1046,9 @@ def _analyze_spec(
                 "INFO",
                 "analysis",
                 f"Repository analysis {result['analysis_status']}",
-                repository_url=spec.url,
+                repository_url=identity.repository_url,
                 commit_sha=sha,
+                subject_key=identity.subject_key,
             )
             _progress(
                 config,
@@ -1100,7 +1103,7 @@ def _analyze_spec(
             for command in acquisition_commands
         )
         fetch_performed = any("fetch" in command for command in acquisition_commands)
-        result["metrics"] = _failed_metrics()
+        result["metrics"] = _failed_metrics("acquisition_failure")
         result["static"] = compatibility_static_result(result["metrics"])
         result["acquisition"] = {
             "repository_url": spec.url,
@@ -1152,8 +1155,9 @@ def _analyze_spec(
             logger,
             "acquisition",
             f"failed ({exc.error_type}): {str(exc).splitlines()[0]}",
-            spec.url,
+            identity.repository_url,
             spec.repository_name,
+            subject_key=identity.subject_key,
         )
         result["repository_end_timestamp"] = utc_now()
         result["repository_duration_seconds"] = round(
@@ -1186,6 +1190,10 @@ def _analyze_spec(
             "unexpected_repository_failure",
             f"{type(exc).__name__}: {exc}",
             traceback.format_exc(),
+        )
+        logger.log(
+            "ERROR", "analysis", f"Repository analysis {result['analysis_status']}",
+            repository_url=identity.repository_url, subject_key=identity.subject_key,
         )
         result["repository_end_timestamp"] = utc_now()
         result["repository_duration_seconds"] = round(
@@ -1250,15 +1258,6 @@ def _dependency_versions() -> dict[str, str | None]:
         except importlib.metadata.PackageNotFoundError:
             values[name] = None
     return values
-
-
-def _git_version() -> str | None:
-    try:
-        return subprocess.run(
-            ["git", "--version"], check=True, capture_output=True, text=True, timeout=10
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return None
 
 
 def _profiler_git_sha() -> str | None:
@@ -1406,18 +1405,23 @@ def _distribution_version() -> str | None:
 
 
 def load_run_input(
-    input_paths: list[str | Path] | None,
+    input_paths: list[str | Path] | None, *, preserve_duplicates: bool = False,
+    source_hashes: dict[str, str] | None = None,
 ) -> tuple[list[RepositorySpec], list[Path], bool, int]:
     paths = [Path(path) for path in input_paths] if input_paths else [PROJECT_ROOT / "input" / "repositories.csv"]
     diagnostics: dict[str, int] = {}
     if len(paths) == 1 and paths[0].suffix.lower() == ".csv":
         specs = load_repositories_csv(
-            paths[0], include_disabled=True, diagnostics=diagnostics
+            paths[0], include_disabled=True, diagnostics=diagnostics,
+            preserve_duplicates=preserve_duplicates, source_hashes=source_hashes,
         )
         return specs, paths, False, diagnostics.get("duplicate_rows_dropped", 0)
     if any(path.suffix.lower() != ".txt" for path in paths):
         raise ValueError("Use one canonical CSV or one or more deprecated TXT input files")
-    specs = load_legacy_txt(paths, diagnostics=diagnostics)
+    specs = load_legacy_txt(
+        paths, diagnostics=diagnostics, preserve_duplicates=preserve_duplicates,
+        source_hashes=source_hashes,
+    )
     return specs, paths, True, diagnostics.get("duplicate_rows_dropped", 0)
 
 
@@ -1528,38 +1532,25 @@ def run_benchmark(
 
         qualification_registry = load_registry(qualification_registry_path)
 
+    input_hashes: dict[str, str] = {}
     if repository_specs is not None and input_paths:
         raise ValueError("Use repository_specs or input_paths, not both")
     if repository_specs is not None:
         all_specs = list(repository_specs)
         paths: list[Path] = []
         legacy = False
-        duplicate_rows_dropped = 0
     else:
-        all_specs, paths, legacy, duplicate_rows_dropped = load_run_input(input_paths)
+        all_specs, paths, legacy, _ = load_run_input(
+            input_paths, preserve_duplicates=True, source_hashes=input_hashes,
+        )
 
-    # The complete accepted population (plan section 11). `all_specs` has
-    # already had identical duplicates collapsed by the loader, so the ledger is
-    # built by re-parsing the source rows instead. Conflicting duplicates raised
-    # during load_run_input and never reach this point.
-    from modules.normalized_input import _file_identity, normalize_specs
-    from modules.repository_input import parse_repository_rows
+    # Parse once. The same population and identities drive measurement and
+    # reporting, including disabled rows and identical duplicates.
+    from modules.normalized_input import normalize_specs, spec_identity
 
-    ledger_specs = list(all_specs)
-    if paths and not legacy:
-        try:
-            reparsed: list[RepositorySpec] = []
-            for path in paths:
-                reparsed.extend(parse_repository_rows(path))
-            ledger_specs = reparsed
-        except (OSError, ValueError):
-            # Re-parsing is an evidence enhancement, never a new failure mode:
-            # these rows already validated once through load_run_input.
-            ledger_specs = list(all_specs)
-
+    identities = [spec_identity(spec, timeout=config.git_timeout_seconds) for spec in all_specs]
     normalization = normalize_specs(
-        ledger_specs,
-        source_files=dict(_file_identity(path) for path in paths if path.is_file()),
+        all_specs, identities=identities, source_files=input_hashes,
     )
 
     # Counts come from the ledger so that run_manifest.json and
@@ -1569,14 +1560,17 @@ def run_benchmark(
     input_row_count = normalization.accepted_row_count
     skipped_disabled_count = normalization.disabled_row_count
     duplicate_rows_dropped = normalization.duplicate_rows_dropped
-    specs = [spec for spec in all_specs if spec.enabled]
+    selected_indices = [row.original_row_index for row in normalization.executing_rows()]
+    specs = [all_specs[index] for index in selected_indices]
+    selected_identities = [identities[index] for index in selected_indices]
     if not specs:
         raise ValueError("Repository input contains no enabled repositories")
     if commit_sha_override:
-        normalized_override = commit_sha_override.strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{7,40}", normalized_override):
-            raise ValueError("--commit-sha must contain 7 to 40 hexadecimal characters")
+        normalized_override = normalize_remote_commit(commit_sha_override)
         specs = [replace(spec, commit_sha=normalized_override) for spec in specs]
+        for row in normalization.rows:
+            if row.normalized_enabled:
+                row.requested_sha = normalized_override
     if acquisition_mode in {"frozen", "offline"}:
         # Local subjects are exempt: Frozen/Offline pin a *remote* revision so a
         # cohort is reproducible without the network. A local snapshot has no
@@ -1596,9 +1590,17 @@ def run_benchmark(
     # never block: `expected_language` is an expectation Metrolith exists partly
     # to test, so refusing on it could stop Metrolith discovering that a
     # repository is written in something else.
+    from modules.vocabularies import SourceMode
+
+    directory_only = bool(specs) and all(
+        identity.source_mode is SourceMode.LOCAL_DIRECTORY_SNAPSHOT and not spec.tracked_only
+        for spec, identity in zip(specs, selected_identities, strict=True)
+    )
     stage_a_report = preflight.stage_a(
         config,
-        acquisition_mode=acquisition_mode,
+        acquisition_mode=(
+            SourceMode.LOCAL_DIRECTORY_SNAPSHOT.value if directory_only else acquisition_mode
+        ),
         expected_languages=[spec.expected_language for spec in specs],
     )
     if stage_a_report.refused:
@@ -1621,7 +1623,7 @@ def run_benchmark(
     # available, because then no cohort content could make the barrier refuse.
     # The guarantee is unchanged — it is enforced exactly when it can matter —
     # and a complete environment pays nothing for it.
-    parser_probes = preflight.probe_parser_capabilities()
+    parser_probes = stage_a_report.parser_probes
     if preflight.barrier_can_refuse(parser_probes):
         # Shared with `diff`'s two-side barrier. Uses the same local/remote
         # dispatch the measurement path uses: calling remote acquisition
@@ -1674,13 +1676,17 @@ def run_benchmark(
             "WARNING", "input", "Legacy TXT input is deprecated; use input/repositories.csv",
             error_type="deprecated_input",
         )
-    parser_startup = validate_parser_initialization()
+    parser_startup = stage_a_report.parser_initialization
     artifacts.logger.log("INFO", "startup", f"Parser initialization: {json.dumps(parser_startup, sort_keys=True)}")
+
+    name_indices = _artifact_name_indices(specs, selected_identities) if len(specs) > 1 else {}
 
     def analyze(indexed_spec: tuple[int, RepositorySpec]):
         index, spec = indexed_spec
+        identity = selected_identities[index - 1]
         return _analyze_spec(
             spec,
+            identity,
             config,
             acquisition_mode,
             artifacts.logger,
@@ -1689,6 +1695,7 @@ def run_benchmark(
             fail_fast,
             execution_mode,
             artifacts.checkpoint_repository,
+            artifact_name_index=name_indices.get(identity.subject_key),
         )
 
     pairs: list[tuple[dict[str, Any], dict[str, Any] | None]] = []
@@ -1706,8 +1713,6 @@ def run_benchmark(
             pairs = list(executor.map(analyze, indexed_specs))
 
     results = [pair[0] for pair in pairs]
-    from modules.run_artifacts import artifact_slug
-
     inventories = {
         artifact_slug(result): inventory
         for result, inventory in pairs
@@ -1718,7 +1723,7 @@ def run_benchmark(
     success_count = sum(result["analysis_status"] == "complete" for result in results)
     partial_count = sum(result["analysis_status"] == "partial" for result in results)
     failure_count = sum(result["analysis_status"] == "failed" for result in results)
-    input_hashes = {str(path): input_sha256(path) for path in paths}
+    dependencies = _dependency_versions()
     manifest = {
         "product_name": "Metrolith",
         "distribution_name": "metrolith",
@@ -1748,10 +1753,12 @@ def run_benchmark(
         "package_distribution_version": _distribution_version(),
         "python_version": platform.python_version(),
         "python_version_exact": sys.version,
-        "git_version": _git_version(),
-        "tree_sitter_version": _dependency_versions()["tree-sitter"],
+        # Record this Run's successful probe. A second process at finalization
+        # could fail and invalidate an otherwise complete history.
+        "git_version": stage_a_report.git_version or "unavailable",
+        "tree_sitter_version": dependencies["tree-sitter"],
         "grammar_versions": {
-            key: value for key, value in _dependency_versions().items() if key != "tree-sitter"
+            key: value for key, value in dependencies.items() if key != "tree-sitter"
         },
         "parser_initialization": parser_startup,
         "operating_system": os.name,
@@ -1762,7 +1769,7 @@ def run_benchmark(
         "start_timestamp": start,
         "end_timestamp": end,
         "worker_count": config.workers,
-        "repository_count": len(specs),
+        "repository_count": len(results),
         "input_row_count": input_row_count,
         "planned_repository_count": len(specs),
         "processed_repository_count": len(results),
@@ -1847,7 +1854,7 @@ def run_benchmark(
         "run_id": artifacts.run_id,
         "run_directory": str(artifacts.run_dir),
         "status": status,
-        "repository_count": len(specs),
+        "repository_count": len(results),
         "success_count": success_count,
         "partial_count": partial_count,
         "failure_count": failure_count,
@@ -1860,7 +1867,7 @@ def run_benchmark(
         "summary_markdown": str(artifacts.run_dir / "summary.md"),
         "results": results,
         "local_source_options": {
-            _identity(spec).subject_key: {"tracked_only": spec.tracked_only}
-            for spec in specs if getattr(spec, "is_local", False)
+            identity.subject_key: {"tracked_only": spec.tracked_only}
+            for spec, identity in zip(specs, selected_identities, strict=True) if spec.is_local
         },
     }

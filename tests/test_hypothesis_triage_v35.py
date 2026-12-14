@@ -241,7 +241,9 @@ class CompareComparabilityTests(unittest.TestCase):
         has_contribution_ledger = True
         has_inventory = True
         normalized_input = ()
-        repositories_by_url: dict = {}
+        succeeded = True
+        finalized = True
+        repositories = ()
         run_id = "x"
         run_directory = "d"
 
@@ -269,8 +271,9 @@ class CompareComparabilityTests(unittest.TestCase):
         self.assertIn("Exclusion Policy", report["incomparable_reason"])
 
     def test_identical_contracts_are_comparable(self):
-        left = self._View(manifest=self._manifest())
-        right = self._View(manifest=self._manifest())
+        rows = open_run(_reference_run()).repositories
+        left = self._View(manifest=self._manifest(), repositories=rows)
+        right = self._View(manifest=self._manifest(), repositories=rows)
         self.assertTrue(compare_command.build_comparison(left, right)["comparable"])
 
 
@@ -315,9 +318,9 @@ class LedgerReadCostTests(unittest.TestCase):
             if item["dimension"] in compare_command.METRIC_DIMENSIONS
         ]
         self.assertTrue(differing, "the fixture must produce metric differences")
-        self.assertLessEqual(
+        self.assertEqual(
             calls["n"], 2,
-            f"expected at most one ledger pass per side, saw {calls['n']}",
+            f"expected one ledger pass per side, saw {calls['n']}",
         )
 
 

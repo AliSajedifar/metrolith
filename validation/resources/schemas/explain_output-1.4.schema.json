@@ -1,0 +1,299 @@
+{
+  "$id": "https://archlens.dev/schemas/explain_output-1.4.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Diagnostic attention groups for one Metrolith run. Each entry identifies a logical subject. Evidence scope and effect are recorded on individual observations.",
+  "properties": {
+    "cross_language_comparability_caveat": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "evaluable_dimensions": {
+      "additionalProperties": {
+        "type": "boolean"
+      },
+      "description": "Which optional dimensions were present, so an absent dimension is reported as not evaluable rather than as a negative finding.",
+      "type": "object"
+    },
+    "explanation_format_version": {
+      "const": "1.4.0"
+    },
+    "grouping_semantics": {
+      "description": "Must state that groups are ATTENTION grouping, not severity and not research impact (plan section 12.2).",
+      "type": "string"
+    },
+    "groups": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "entries": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "cognitive_metric_name": {
+                  "type": "string"
+                },
+                "cognitive_state": {
+                  "type": "string"
+                },
+                "complexity_contract_version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "complexity_state": {
+                  "description": "Complexity Contract 1.0.0 measurement state. `absent` means the run predates complexity entirely and is a different fact from a failed measurement; neither is a zero.",
+                  "enum": [
+                    "complete",
+                    "partial",
+                    "failed",
+                    "not_applicable",
+                    "absent"
+                  ]
+                },
+                "complexity_unavailable_reason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "evaluable_dimensions": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "type": "object"
+                },
+                "evidence": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "category": {
+                        "type": "string"
+                      },
+                      "evidence_scope": {
+                        "enum": [
+                          "file",
+                          "repository",
+                          "run"
+                        ]
+                      },
+                      "metric_effect": {
+                        "enum": [
+                          "recorded",
+                          "unavailable",
+                          "unknown"
+                        ]
+                      },
+                      "module": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "relative_path": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "evidence_scope",
+                      "category",
+                      "relative_path",
+                      "metric_effect",
+                      "module"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "evidence_count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "expected_language": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "expected_language_family_status": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "explanation_completeness": {
+                  "enum": [
+                    "complete",
+                    "insufficient_evidence"
+                  ]
+                },
+                "git_mode_map_state": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "metric_statuses": {
+                  "additionalProperties": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "type": "object"
+                },
+                "parser_compatibility_strategies": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "partial_origin": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "recorded_status": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "repository_url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "subject_key": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "unknown_categories": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "cognitive_metric_name",
+                "cognitive_state",
+                "complexity_contract_version",
+                "complexity_state",
+                "complexity_unavailable_reason",
+                "evaluable_dimensions",
+                "evidence",
+                "evidence_count",
+                "expected_language",
+                "expected_language_family_status",
+                "explanation_completeness",
+                "git_mode_map_state",
+                "metric_statuses",
+                "parser_compatibility_strategies",
+                "partial_origin",
+                "recorded_status",
+                "repository_url",
+                "subject_key",
+                "unknown_categories"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "group": {
+            "enum": [
+              "invalid-artifacts",
+              "unavailable-measurements",
+              "complexity-unavailable",
+              "expected-family-failed",
+              "expected-family-partial",
+              "multiple",
+              "secondary-language-only"
+            ]
+          }
+        },
+        "required": [
+          "group",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "lifecycle": {
+      "description": "Structural readability of the run, from `classify_lifecycle`. This is NOT a success verdict: a run whose artifacts decode but whose integrity failed is `finalized_valid` with a failed `run_integrity_status`. Use `run_integrity_status` for success.",
+      "enum": [
+        "finalized_valid",
+        "finalized_invalid",
+        "running",
+        "interrupted",
+        "undeclared_version",
+        "unsupported_version",
+        "corrupt"
+      ]
+    },
+    "provenance_warnings": {
+      "description": "Recorded provenance warnings, copied verbatim.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "repository_filter": {
+      "description": "The subject key or source URL selected with --repo, if any.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "repository_filter_unmatched": {
+      "description": "True when a filter was supplied and matched no repository. Reported rather than silently returning an empty explanation.",
+      "type": "boolean"
+    },
+    "run_evidence": {
+      "description": "Run-scoped diagnostic evidence. Half of the shared diagnostic model; previously discarded here, which let `explain` report a lifecycle of `finalized_invalid` while showing nothing about why.",
+      "items": {
+        "additionalProperties": true,
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "run_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "run_integrity_status": {
+      "description": "The run's own terminal integrity verdict, copied from run_status.json. Null when no terminal status was ever published. This, not `lifecycle`, decides whether the run succeeded.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "cross_language_comparability_caveat",
+    "evaluable_dimensions",
+    "explanation_format_version",
+    "grouping_semantics",
+    "groups",
+    "lifecycle",
+    "provenance_warnings",
+    "repository_filter",
+    "repository_filter_unmatched",
+    "run_evidence",
+    "run_id",
+    "run_integrity_status"
+  ],
+  "title": "Metrolith explain output 1.4",
+  "type": "object"
+}

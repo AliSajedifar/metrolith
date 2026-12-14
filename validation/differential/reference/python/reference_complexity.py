@@ -162,7 +162,7 @@ def _measure(body, source_lines):
         # `elif` does not nest: parso keeps it inside the SAME if_stmt, so an
         # elif chain is naturally flat here and no special case is needed.
         inner = depth + 1 if opens_nesting(node) else depth
-        if _type(node) == "match_stmt":
+        if node_type == "match_stmt":
             inner = depth + 1
 
         for child in _children(node):

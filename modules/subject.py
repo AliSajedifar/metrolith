@@ -41,17 +41,19 @@ would give every commit a new one.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit, urlunsplit
 
+from modules.config import DEFAULT_GIT_TIMEOUT_SECONDS
 from modules.vocabularies import (
     SourceMode,
     SubjectKeyBasis,
-    WorkingTreeState,
 )
 
 #: Version of the `analysis_scope_hash` construction. A change to what the hash
@@ -70,10 +72,33 @@ ANALYSIS_SCOPE_HASH_VERSION = "2.0.0"
 
 _GITHUB_LIKE = re.compile(
     r"^(?:https?://|git@|ssh://git@)"
-    r"(?P<host>[^/:]+)[:/]"
+    r"(?P<host>[^/:@]+)[:/]"
     r"(?P<owner>[^/]+)/"
     r"(?P<name>[^/]+?)(?:\.git)?/?$"
 )
+
+
+def _public_locator(locator: str) -> str | None:
+    """Keep connection settings out of portable identity and local Run records."""
+    value = locator.strip()
+    if not value or any(char.isspace() for char in value):
+        return None
+    if value.startswith("git@"):
+        return value.partition("?")[0].partition("#")[0]
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme not in {"https", "http", "ssh"} or not parts.netloc:
+        return None
+    authority = parts.netloc.rpartition("@")[2]
+    if not authority or "\\" in authority:
+        return None
+    if parts.scheme == "ssh":
+        if parts.username != "git":
+            return None
+        authority = "git@" + authority
+    return urlunsplit((parts.scheme, authority, parts.path, "", ""))
 
 
 def canonical_remote_subject_key(locator: str) -> str | None:
@@ -84,7 +109,7 @@ def canonical_remote_subject_key(locator: str) -> str | None:
     the same key — otherwise the same project analyzed over two transports would
     look like two subjects.
     """
-    match = _GITHUB_LIKE.match((locator or "").strip())
+    match = _GITHUB_LIKE.fullmatch(_public_locator(locator or "") or "")
     if match is None:
         return None
     host = match.group("host").lower()
@@ -95,24 +120,26 @@ def canonical_remote_subject_key(locator: str) -> str | None:
     return f"{host}/{owner}/{name}"
 
 
-def _git(arguments: list[str], cwd: Path) -> str | None:
+def _git(arguments: list[str], cwd: Path, *, timeout: int) -> str | None:
     """Run a read-only Git command, or return None. Never raises."""
     from modules.config import git_command_prefix
+    from modules.local_source import local_git_environment
 
     try:
         completed = subprocess.run(
             [*git_command_prefix(), "-C", str(cwd), *arguments],
-            check=True, capture_output=True, text=True, timeout=30,
+            check=True, capture_output=True, encoding="utf-8", timeout=timeout,
+            env=local_git_environment(),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         return None
     return completed.stdout.strip()
 
 
-def git_origin_locator(path: Path) -> str | None:
-    """The push/fetch origin of a local Git repository, if it has a usable one."""
-    origin = _git(["remote", "get-url", "origin"], path)
-    return origin or None
+def git_origin_locator(path: Path, *, timeout: int = DEFAULT_GIT_TIMEOUT_SECONDS) -> str | None:
+    """Return a displayable origin without user information, query or fragment."""
+    origin = _git(["remote", "get-url", "origin"], path, timeout=timeout)
+    return _public_locator(origin) if origin else None
 
 
 def local_fallback_subject_key(path: Path) -> str:
@@ -128,9 +155,14 @@ def local_fallback_subject_key(path: Path) -> str:
     The path is hashed rather than embedded so an absolute host path does not
     leak into an artifact that may be shared.
     """
-    resolved = str(Path(path).resolve()).replace("\\", "/").casefold()
-    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:16]
-    return f"local:{Path(path).resolve().name.casefold()}:{digest}"
+    resolved = Path(path).resolve()
+    # POSIX permits case-distinct names and literal backslashes. Preserve
+    # those bytes. Keep the existing Windows separator and case convention.
+    key_path = resolved.as_posix()
+    if os.name == "nt":
+        key_path = key_path.casefold()
+    digest = hashlib.sha256(key_path.encode("utf-8")).hexdigest()[:16]
+    return f"local:{resolved.name.casefold()}:{digest}"
 
 
 @dataclass(frozen=True)
@@ -166,6 +198,7 @@ def resolve_subject_identity(
     explicit_subject_key: str | None = None,
     repository_url: str | None = None,
     local_path: Path | None = None,
+    timeout: int = DEFAULT_GIT_TIMEOUT_SECONDS,
 ) -> SubjectIdentity:
     """Resolve identity by the agreed precedence.
 
@@ -175,6 +208,8 @@ def resolve_subject_identity(
     3. canonical Git origin identity for a local repository that has one;
     4. a deterministic local fallback, marked non-portable.
     """
+    if repository_url:
+        repository_url = _public_locator(repository_url)
     if explicit_subject_key and explicit_subject_key.strip():
         return SubjectIdentity(
             subject_key=explicit_subject_key.strip(),
@@ -196,7 +231,10 @@ def resolve_subject_identity(
             )
 
     if local_path is not None:
-        origin = git_origin_locator(Path(local_path))
+        origin = (
+            None if source_mode is SourceMode.LOCAL_DIRECTORY_SNAPSHOT
+            else git_origin_locator(Path(local_path), timeout=timeout)
+        )
         if origin:
             canonical = canonical_remote_subject_key(origin)
             if canonical:

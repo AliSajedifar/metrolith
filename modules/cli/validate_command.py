@@ -42,93 +42,68 @@ def schema_only_report(run_directory: Path) -> dict[str, Any]:
     warnings: list[str] = []
     checked: list[str] = []
 
-    # Documents are collected before any of them is validated, because the
-    # schema each one must be judged against depends on the Artifact Schema the
-    # manifest declares — and the manifest is itself one of the documents.
-    #
-    # This matters. Literal schema validity has to be evaluated against the
-    # contract the artifact *declares*, not against whatever is newest. A 1.5.0
-    # artifact carrying a known 1.5 defect satisfies the relaxed 1.6 schema
-    # byte-for-byte, so validating it against 1.6 would report `schema_valid`
-    # and quietly erase the fact that it violates its own published contract.
-    collected: list[tuple[str, Any, str]] = []
-    manifest: dict[str, Any] | None = None
+    # The manifest is first. It selects the contract for every following
+    # document, including its own. Process each document in this call so a
+    # large analysis and all of its per-repository copies never coexist here.
+    declared: Any = None
+    satisfies_current_schema = True
+    accepted: list[dict[str, Any]] = []
 
-    for schema_name, filename, mandatory, root_type in SINGLE_DOCUMENTS:
-        path = run / filename
-        if not path.exists():
-            if mandatory:
-                violations.append({
-                    "code": "artifact_missing",
-                    "artifact": filename,
-                    "message": "mandatory artifact is absent",
-                })
-            else:
-                warnings.append(f"optional projection {filename} is absent")
-            continue
+    def check(logical: str, relative: str, root_type: type = dict) -> None:
+        nonlocal declared, satisfies_current_schema
         try:
-            document = load_document(path, filename, expect=root_type)
+            document = load_document(run / relative, relative, expect=root_type)
         except ArtifactStructureError as exc:
             violations.append(exc.as_dict())
-            continue
-        if filename == "run_manifest.json":
-            manifest = document
-        collected.append((schema_name, document, filename))
-        checked.append(filename)
+            satisfies_current_schema = False
+            return
+        checked.append(relative)
+        if logical == "run_manifest":
+            declared = document.get("artifact_schema_version")
+            pairing = check_inventory_pairing(
+                classify_artifact_schema(declared), document.get("inventory_schema_version")
+            )
+            if pairing:
+                warnings.append(pairing)
 
-    declared = (manifest or {}).get("artifact_schema_version")
+        # A known 1.5 defect can satisfy 1.6 literally. Always check the
+        # declared contract before considering native compatibility separately.
+        name = schema_store.schema_name_for(logical, declared)
+        found = schema_store.validate_document(name, document, relative)
+        if satisfies_current_schema:
+            current = found if logical == name else schema_store.validate_document(
+                logical, document, relative
+            )
+            satisfies_current_schema = not current
+        if found:
+            real, waived = known_exceptions.partition(
+                logical, found, document, declared_artifact_schema=declared
+            )
+            violations.extend(error.as_dict() for error in real)
+            accepted.extend(item.as_dict() for item in waived)
+
+    for logical, filename, mandatory, root_type in SINGLE_DOCUMENTS:
+        if (run / filename).exists():
+            check(logical, filename, root_type)
+        elif mandatory:
+            satisfies_current_schema = False
+            violations.append({
+                "code": "artifact_missing",
+                "artifact": filename,
+                "message": "mandatory artifact is absent",
+            })
+        else:
+            warnings.append(f"optional projection {filename} is absent")
+
     verdict = classify_artifact_schema(declared)
-    pairing = check_inventory_pairing(verdict, (manifest or {}).get("inventory_schema_version"))
-    if pairing:
-        warnings.append(pairing)
-
-    for family, schema_name in (("file_inventory", "file_inventory"),
-                                ("repositories", "repository_document")):
+    for family, logical in (("file_inventory", "file_inventory"),
+                            ("repositories", "repository_document")):
         directory = run / family
         if not directory.is_dir():
             warnings.append(f"optional projection directory {family}/ is absent")
             continue
         for path in sorted(directory.glob("*.json")):
-            relative = f"{family}/{path.name}"
-            try:
-                document = load_document(path, relative)
-            except ArtifactStructureError as exc:
-                violations.append(exc.as_dict())
-                continue
-            collected.append((schema_name, document, relative))
-            checked.append(relative)
-
-    pending: list[tuple[str, Any, list[Any]]] = []
-    satisfies_current_schema = True
-    for logical, document, relative in collected:
-        declared_name = schema_store.schema_name_for(logical, declared)
-        found = schema_store.validate_document(declared_name, document, relative)
-        if found:
-            pending.append((logical, document, found))
-        # Whether today's schema would also accept these bytes is a *separate*
-        # question from validity under the declared contract, and is reported as
-        # its own field rather than being allowed to redefine the first.
-        #
-        # It is emphatically not "can the reader open this": the strict reader
-        # reads every supported generation. A 1.5 artifact predates the Artifact
-        # 1.7 subject model, so it lacks `subject_key` and `source_mode` and does
-        # not satisfy the current schema — while remaining perfectly valid under
-        # the 1.5 contract it declares.
-        if satisfies_current_schema and schema_store.validate_document(
-            logical, document, relative
-        ):
-            satisfies_current_schema = False
-
-    # Partition buffered violations against the one shared exception registry
-    # that finalization also consults, so the two commands can never reach
-    # opposite verdicts about the same artifact.
-    accepted: list[dict[str, Any]] = []
-    for schema_name, document, errors in pending:
-        real, waived = known_exceptions.partition(
-            schema_name, errors, document, declared_artifact_schema=declared
-        )
-        violations.extend(error.as_dict() for error in real)
-        accepted.extend(item.as_dict() for item in waived)
+            check(logical, f"{family}/{path.name}")
 
     # Three outcomes, never two. Reporting a waived historical artifact as
     # "schema valid" would launder a known schema defect into a guarantee, so

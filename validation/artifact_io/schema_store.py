@@ -140,9 +140,9 @@ SCHEMA_REGISTRY: dict[str, tuple[str, str]] = {
     "analysis_1_6_historical": ("analysis-1.6.schema.json", "1.6.0"),
     "repository_document_1_6_historical": ("repository_document-1.6.schema.json", "1.6.0"),
     "log_event": ("log_event-1.5.schema.json", "1.5.0"),
-    # Inventory keeps its own independent schema version. 1.7.0 is the
-    # correction-only pairing for Artifact Schema 1.6.0.
-    "file_inventory": ("file_inventory-1.7.schema.json", "1.7.0"),
+    # Inventory has a separate version. Artifact 1.13 pairs with Inventory 1.8.
+    "file_inventory": ("file_inventory-1.8.schema.json", "1.8.0"),
+    "file_inventory_1_7_historical": ("file_inventory-1.7.schema.json", "1.7.0"),
     # Frozen predecessors, retained byte-for-byte for historical artifacts.
     "run_manifest_1_5_historical": ("run_manifest-1.5.schema.json", "1.5.0"),
     "run_status_1_5_historical": ("run_status-1.5.schema.json", "1.5.0"),
@@ -173,13 +173,18 @@ SCHEMA_REGISTRY: dict[str, tuple[str, str]] = {
     "recoveries_row_1_7_historical": ("recoveries_row-1.7.schema.json", "1.7.0"),
     "recoveries_row_1_5_historical": ("recoveries_row-1.5.schema.json", "1.5.0"),
     "frozen_input_row": ("frozen_input_row-1.5.schema.json", "1.5.0"),
-    "retry_input_row": ("retry_input_row-1.5.schema.json", "1.5.0"),
-    "normalized_input_row": ("normalized_input_row-1.7.schema.json", "1.7.0"),
+    # Artifact 1.13 corrects the accepted widths of requested and observed
+    # Git object IDs. The row columns and all run-level JSON schemas are shared.
+    "retry_input_row": ("retry_input_row-1.13.schema.json", "1.13.0"),
+    "retry_input_row_1_5_historical": ("retry_input_row-1.5.schema.json", "1.5.0"),
+    "normalized_input_row": ("normalized_input_row-1.13.schema.json", "1.13.0"),
+    "normalized_input_row_1_7_historical": ("normalized_input_row-1.7.schema.json", "1.7.0"),
     "normalized_input_row_1_5_historical": ("normalized_input_row-1.5.schema.json", "1.5.0"),
     # 1.9 adds three columns: per-file structural/nloc status and callable_count.
     # This row contract is `additionalProperties: false`, so unlike the run
     # documents this is a HARD requirement, not a discipline choice.
-    "contribution_row": ("contribution_row-1.9.schema.json", "1.9.0"),
+    "contribution_row": ("contribution_row-1.13.schema.json", "1.13.0"),
+    "contribution_row_1_9_historical": ("contribution_row-1.9.schema.json", "1.9.0"),
     "contribution_row_1_7_historical": ("contribution_row-1.7.schema.json", "1.7.0"),
     "contribution_row_1_5_historical": ("contribution_row-1.5.schema.json", "1.5.0"),
     "contribution_container": ("contribution_container-1.5.schema.json", "1.5.0"),
@@ -202,13 +207,15 @@ SCHEMA_REGISTRY: dict[str, tuple[str, str]] = {
     # material, and 1.2 was GENERATED from 1.1 by script rather than copied.
     # 1.3 adds the two cognitive fields on every entry. Each superseded output
     # is retained under its own historical name, byte-for-byte.
-    "explain_output": ("explain_output-1.3.schema.json", "1.3.0"),
+    "explain_output": ("explain_output-1.4.schema.json", "1.4.0"),
+    "explain_output_1_3_historical": ("explain_output-1.3.schema.json", "1.3.0"),
     "explain_output_1_2_historical": ("explain_output-1.2.schema.json", "1.2.0"),
     "explain_output_1_1_historical": ("explain_output-1.1.schema.json", "1.1.0"),
     "explain_output_1_0_historical": ("explain_output-1.0.schema.json", "1.0.0"),
     "compare_output": ("compare_output-1.1.schema.json", "1.1.0"),
     "compare_output_1_0_historical": ("compare_output-1.0.schema.json", "1.0.0"),
-    "reproduction_output": ("reproduction_output-1.1.schema.json", "1.1.0"),
+    "reproduction_output": ("reproduction_output-1.2.schema.json", "1.2.0"),
+    "reproduction_output_1_1_historical": ("reproduction_output-1.1.schema.json", "1.1.0"),
     "reproduction_output_1_0_historical": ("reproduction_output-1.0.schema.json", "1.0.0"),
     # F-P3-7: `report_metadata` has no producer. `archlens report` writes an
     # HTML file and prints a byte count; it never emits this document. A
@@ -216,7 +223,8 @@ SCHEMA_REGISTRY: dict[str, tuple[str, str]] = {
     # it is a false contract, so it is demoted to historical rather than
     # justified by inventing an output nobody asked for.
     "report_metadata_historical": ("report_metadata-1.0.schema.json", "1.0.0"),
-    "performance_profile": ("performance_profile-1.0.schema.json", "1.0.0"),
+    "performance_profile": ("performance_profile-1.1.schema.json", "1.1.0"),
+    "performance_profile_1_0_historical": ("performance_profile-1.0.schema.json", "1.0.0"),
     # UI-neutral derived presentation data. It is intentionally absent from
     # modules.standalone_contracts because a Report View is never evidence.
     "report_view": ("report_view-1.0.schema.json", "1.0.0"),
@@ -400,9 +408,16 @@ _DOCUMENTS_CHANGED_BY_1_11: dict[str, str] = {
     "language_metrics_row": "language_metrics_row_1_7_historical",
 }
 
-#: The two provenance documents Artifact Schema 1.12 changed, mapped to the
-#: exact bytes every earlier generation declared.
-_DOCUMENTS_CHANGED_BY_1_12: dict[str, str] = {
+#: Older mappings override these defaults with their own exact row versions.
+_CONTRACTS_THROUGH_1_12: dict[str, str] = {
+    "file_inventory": "file_inventory_1_7_historical",
+    "contribution_row": "contribution_row_1_9_historical",
+    "normalized_input_row": "normalized_input_row_1_7_historical",
+    "retry_input_row": "retry_input_row_1_5_historical",
+}
+
+_THROUGH_1_11: dict[str, str] = {
+    **_CONTRACTS_THROUGH_1_12,
     "run_manifest": "run_manifest_1_11_historical",
     "environment": "environment_1_5_historical",
 }
@@ -416,17 +431,17 @@ _ROW_SCHEMAS_1_7: dict[str, str] = {
 }
 
 HISTORICAL_SCHEMA_NAMES: dict[tuple[int, int], dict[str, str]] = {
-    (1, 11): dict(_DOCUMENTS_CHANGED_BY_1_12),
+    (1, 12): dict(_CONTRACTS_THROUGH_1_12),
+    (1, 11): dict(_THROUGH_1_11),
     # 1.10 differs from the native 1.11 in exactly the four documents
     # qualification touched.
-    (1, 10): {**_DOCUMENTS_CHANGED_BY_1_12, **_DOCUMENTS_CHANGED_BY_1_11},
+    (1, 10): {**_THROUGH_1_11, **_DOCUMENTS_CHANGED_BY_1_11},
     # 1.9 differs from the native 1.11 in the four documents qualification
     # touched AND the five cognitive complexity touched. `run_manifest` appears
     # in both sets; the 1.9 mapping wins because it is the more specific
     # generation, which is why this merge is ordered rather than a plain union.
-    # `contribution_row` is native-shared at 1.9 and needs no remap.
     (1, 9): {
-        **_DOCUMENTS_CHANGED_BY_1_12,
+        **_THROUGH_1_11,
         **_ROW_SCHEMAS_1_7,
         **_DOCUMENTS_CHANGED_BY_1_10,
     },
@@ -434,19 +449,19 @@ HISTORICAL_SCHEMA_NAMES: dict[tuple[int, int], dict[str, str]] = {
     # contracts qualification later touched. `recoveries_row` is already
     # native-shared at 1.8 and needs no remap here.
     (1, 8): {
-        **_DOCUMENTS_CHANGED_BY_1_12,
+        **_THROUGH_1_11,
         **_ROW_SCHEMAS_1_7,
         **_DOCUMENTS_CHANGED_BY_1_9,
     },
     # 1.7 differs in those, plus `recoveries_row`, which 1.8 corrected.
     (1, 7): {
-        **_DOCUMENTS_CHANGED_BY_1_12,
+        **_THROUGH_1_11,
         **_ROW_SCHEMAS_1_7,
         **_DOCUMENTS_CHANGED_BY_1_9,
         "recoveries_row": "recoveries_row_1_7_historical",
     },
     (1, 6): {
-        **_DOCUMENTS_CHANGED_BY_1_12,
+        **_THROUGH_1_11,
         **_ROW_SCHEMAS_1_5,
         "run_manifest": "run_manifest_1_6_historical",
         "run_status": "run_status_1_6_historical",
@@ -455,7 +470,7 @@ HISTORICAL_SCHEMA_NAMES: dict[tuple[int, int], dict[str, str]] = {
         # Artifact Schema 1.6 pairs with Inventory Schema 1.7.
     },
     (1, 5): {
-        **_DOCUMENTS_CHANGED_BY_1_12,
+        **_THROUGH_1_11,
         **_ROW_SCHEMAS_1_5,
         **_RUN_DOCUMENTS_1_5,
         # Artifact Schema 1.5 pairs with Inventory Schema 1.6.
@@ -478,14 +493,14 @@ HISTORICAL_SCHEMA_NAMES: dict[tuple[int, int], dict[str, str]] = {
     # The 1.5 compatibility waivers are NOT inherited: `known_exceptions`
     # applies them only to an artifact declaring exactly 1.5.0.
     (1, 4): {
-        **_DOCUMENTS_CHANGED_BY_1_12,
+        **_THROUGH_1_11,
         **_ROW_SCHEMAS_1_5,
         **_RUN_DOCUMENTS_1_5,
         # Artifact Schema 1.4 pairs with Inventory Schema 1.6.
         "file_inventory": "file_inventory_1_6_historical",
     },
     (1, 3): {
-        **_DOCUMENTS_CHANGED_BY_1_12,
+        **_THROUGH_1_11,
         **_ROW_SCHEMAS_1_5,
         **_RUN_DOCUMENTS_1_5,
         # Artifact Schema 1.3 declares Inventory Schema 1.5.0, for which no

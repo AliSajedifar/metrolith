@@ -117,10 +117,11 @@ class GoToolchainTests(unittest.TestCase):
                     )
 
     def test_a_non_exact_toolchain_is_refused(self):
-        with self.assertRaises(cognitive_drivers.ToolchainRefused):
-            cognitive_drivers.refuse_silent_escalation(
-                {"GOTOOLCHAIN": "1.25.12", "GOPROXY": "off"}
-            )
+        for value in ("1.25.12", "go1", "go1.25", "go1.25.12+auto", "go1.25.12+path"):
+            with self.subTest(value), self.assertRaises(cognitive_drivers.ToolchainRefused):
+                cognitive_drivers.refuse_silent_escalation(
+                    {"GOTOOLCHAIN": value, "GOPROXY": "off"}
+                )
 
     def test_a_reachable_proxy_is_refused(self):
         with self.assertRaises(cognitive_drivers.ToolchainRefused):
@@ -666,11 +667,6 @@ class ScopeBoundaryTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
-def _provisioned() -> bool:
-    return cognitive_drivers.availability()["all_provisioned"]
-
-
-@unittest.skipUnless(_provisioned(), "the CG reference environment is not provisioned")
 class LiveReferenceHarnessTests(unittest.TestCase):
     """The drivers actually run, and reproduce the recorded zero behaviour.
 
@@ -686,18 +682,39 @@ class LiveReferenceHarnessTests(unittest.TestCase):
         from pathlib import Path
 
         cls._directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._directory.cleanup)
         cls.work = Path(cls._directory.name)
+        cls.available = cognitive_drivers.availability()["languages"]
+        cls.probes = {}
+        cls.pmd = None
 
-    @classmethod
-    def tearDownClass(cls):
-        cls._directory.cleanup()
+    def _need(self, language):
+        if not self.available[language]:
+            self.skipTest(f"{language} cognitive reference is not provisioned")
+
+    def _probe_live(self, language):
+        self._need(language)
+        if language not in self.probes:
+            self.probes[language] = cognitive_drivers.probe_zero_suppression(
+                language, self.work / f"probe_{language}"
+            )
+        return self.probes[language]
+
+    def _java_pair(self):
+        self._need("Java")
+        if self.pmd is None:
+            type(self).pmd = cognitive_drivers.run_pmd(
+                cognitive_drivers.PROBE_ROOT, ["ZeroProbe.java"], self.work / "pmd"
+            )
+        return self.pmd
 
     def test_every_reference_reproduces_its_recorded_zero_verdict(self):
-        for language in LANGUAGES:
+        ready = [language for language in LANGUAGES if self.available[language]]
+        if not ready:
+            self.skipTest("no cognitive reference is provisioned")
+        for language in ready:
             with self.subTest(language):
-                live = cognitive_drivers.probe_zero_suppression(
-                    language, self.work / f"probe_{language}"
-                )
+                live = self._probe_live(language)
                 self.assertTrue(
                     live.control_reported,
                     "the non-zero control must be reported, or the probe proves "
@@ -710,6 +727,7 @@ class LiveReferenceHarnessTests(unittest.TestCase):
         """The G2-A correction, executed. `-over N` is strictly-greater-than, so
         the default hides zeros; G1-A's N3 concluded gocognit cannot report one
         at all, and it can."""
+        self._need("Go")
         run = cognitive_drivers.run_gocognit(
             cognitive_drivers.PROBE_ROOT, ["zeroprobe.go"]
         )
@@ -720,9 +738,7 @@ class LiveReferenceHarnessTests(unittest.TestCase):
     def test_pmd_enumerates_the_callable_its_metric_run_suppresses(self):
         """The Java protocol end to end: the enumeration carries the zero the
         cognitive rule refuses to print."""
-        run = cognitive_drivers.run_pmd(
-            cognitive_drivers.PROBE_ROOT, ["ZeroProbe.java"], self.work / "pmd"
-        )
+        run = self._java_pair()
         measured = {row["qualified_name"] for row in run.rows}
         enumerated = {row["qualified_name"] for row in run.enumerated}
         self.assertEqual(measured, {"nonZeroCallable"})
@@ -730,6 +746,7 @@ class LiveReferenceHarnessTests(unittest.TestCase):
         self.assertTrue(enumerated - measured, "nothing to infer a zero from")
 
     def test_sonarjs_enumerates_the_callable_its_metric_run_suppresses(self):
+        self._need("JavaScript")
         for language, filename in (
             ("JavaScript", "zeroprobe.js"), ("TypeScript", "zeroprobe.ts")
         ):
@@ -742,6 +759,7 @@ class LiveReferenceHarnessTests(unittest.TestCase):
                 self.assertEqual(len(run.enumerated), 2, "both callables enumerated")
 
     def test_the_python_reference_returns_a_zero_rather_than_omitting_it(self):
+        self._need("Python")
         run = cognitive_drivers.run_python_reference(
             cognitive_drivers.PROBE_ROOT, ["zeroprobe.py"], self.work / "py"
         )
@@ -753,9 +771,7 @@ class LiveReferenceHarnessTests(unittest.TestCase):
     def test_the_java_protocol_produces_an_inferred_zero_end_to_end(self):
         """Driver output, real matcher, real protocol: the one path that turns
         silence into a number."""
-        run = cognitive_drivers.run_pmd(
-            cognitive_drivers.PROBE_ROOT, ["ZeroProbe.java"], self.work / "pmd_e2e"
-        )
+        run = self._java_pair()
         reference = cognitive_layer2.build_reference_side(
             metric_rows=run.rows, enumerated_rows=run.enumerated
         )
@@ -773,9 +789,7 @@ class LiveReferenceHarnessTests(unittest.TestCase):
                 "structural_complexity_status": "complete",
             },
         ]
-        live = cognitive_drivers.probe_zero_suppression(
-            "Java", self.work / "probe_e2e"
-        )
+        live = self._probe_live("Java")
         observations = cognitive_layer2.compare_pairs(
             subject_key="probe", language="Java",
             match=callable_matching.match_callables(archlens, reference),
@@ -795,9 +809,7 @@ class LiveReferenceHarnessTests(unittest.TestCase):
     def test_a_callable_absent_from_the_enumeration_stays_uninferred(self):
         """The counterpart, on real driver output: an ArchLens callable PMD's
         own parser never enumerated must not become a zero."""
-        run = cognitive_drivers.run_pmd(
-            cognitive_drivers.PROBE_ROOT, ["ZeroProbe.java"], self.work / "pmd_miss"
-        )
+        run = self._java_pair()
         reference = cognitive_layer2.build_reference_side(
             metric_rows=run.rows, enumerated_rows=run.enumerated
         )

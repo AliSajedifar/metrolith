@@ -106,15 +106,25 @@ def add_parser(sub) -> None:
 # Side resolution
 # --------------------------------------------------------------------------
 
-def _natural_subject_key(spec: SideSpec, *, expected_language, architecture_type) -> str:
+def _natural_subject_key(spec: SideSpec, *, expected_language, architecture_type, timeout: int) -> str:
     """The identity a side resolves to on its own evidence, before any override."""
-    from modules.benchmark_runner import _identity
+    from modules.normalized_input import spec_identity
 
     repository_spec = revision_diff.side_to_repository_spec(
         spec, subject_key=None, expected_language=expected_language,
         architecture_type=architecture_type,
     )
-    return _identity(repository_spec).subject_key
+    return spec_identity(repository_spec, timeout=timeout).subject_key
+
+
+def _require_measurement(spec: SideSpec, repository) -> None:
+    if repository.get("analysis_status") in {"failed", "interrupted"} and not repository.get(
+        "analysis_scope_hash"
+    ):
+        raise revision_diff.DiffRefused([{
+            "dimension": "analysis_outcome", "from": spec.describe(), "to": None,
+            "detail": f"{spec.label} side failed before a source scope was measured",
+        }])
 
 
 def _open_existing(spec: SideSpec, *, subject_key: str | None) -> ResolvedSide:
@@ -132,13 +142,18 @@ def _open_existing(spec: SideSpec, *, subject_key: str | None) -> ResolvedSide:
                 f"{view.compatibility.reason}"
             ),
         }])
-    if view.structural_errors:
+    if not view.structural_errors and view.finalized and view.succeeded:
+        view.materialize_diagnostics()
+    if view.structural_errors or not view.finalized or not view.succeeded:
+        problem = view.structural_errors[0] if view.structural_errors else (
+            f"run has no successful terminal state ({view.integrity_status!r})"
+        )
         raise revision_diff.DiffRefused([{
             "dimension": "artifact_structure",
             "from": spec.describe(), "to": None,
             "detail": (
                 f"{spec.label} side {spec.run_directory}: "
-                f"{view.structural_errors[0]}"
+                f"{problem}"
             ),
         }])
 
@@ -156,7 +171,12 @@ def _open_existing(spec: SideSpec, *, subject_key: str | None) -> ResolvedSide:
     # Subject-keyed selection. `repositories_by_url` would silently drop a local
     # subject, and historical artifacts predate `subject_key` entirely, so the
     # canonical key is derived through the shared compatibility helper.
-    by_subject = {subject_key_of(dict(item)): item for item in repositories}
+    by_subject = {subject_key_of(item): item for item in repositories}
+    if len(by_subject) != len(repositories):
+        raise revision_diff.DiffRefused([{
+            "dimension": "subject_selection", "from": spec.describe(), "to": None,
+            "detail": f"{spec.label} side contains duplicate logical subjects",
+        }])
     if subject_key is not None:
         chosen = by_subject.get(subject_key)
         if chosen is None:
@@ -171,7 +191,8 @@ def _open_existing(spec: SideSpec, *, subject_key: str | None) -> ResolvedSide:
     else:
         chosen = repositories[0]
 
-    natural = subject_key_of(dict(chosen))
+    _require_measurement(spec, chosen)
+    natural = subject_key_of(chosen)
     warnings = [str(item) for item in view.warnings]
     return ResolvedSide(
         spec=spec, run_directory=Path(view.run_directory), view=view,
@@ -220,9 +241,10 @@ def _analyze_side(spec: SideSpec, config, *, subject_key, expected_language,
             "detail": f"{spec.label} side produced no repository result",
         }])
     chosen = repositories[0]
+    _require_measurement(spec, chosen)
     return ResolvedSide(
         spec=spec, run_directory=run_directory, view=view, repository=chosen,
-        subject_key=subject_key_of(dict(chosen)),
+        subject_key=subject_key_of(chosen),
         natural_subject_key=natural_key,
         freshly_analyzed=True,
         warnings=[str(item) for item in view.warnings],
@@ -278,15 +300,19 @@ def resolve_sides(from_spec: SideSpec, to_spec: SideSpec, config, *,
             continue
         natural[spec.label] = _natural_subject_key(
             spec, expected_language=expected_language,
-            architecture_type=architecture_type,
+            architecture_type=architecture_type, timeout=config.git_timeout_seconds,
         )
 
+    existing = {
+        spec.label: _open_existing(spec, subject_key=subject_key)
+        for spec in (from_spec, to_spec) if spec.kind == "existing_run"
+    }
     two_side_capability_barrier([from_spec, to_spec], config)
 
     resolved = []
     for spec in (from_spec, to_spec):
         if spec.kind == "existing_run":
-            resolved.append(_open_existing(spec, subject_key=subject_key))
+            resolved.append(existing[spec.label])
         else:
             resolved.append(_analyze_side(
                 spec, config, subject_key=subject_key,
@@ -317,41 +343,43 @@ def _canonical_language(value: str | None) -> str | None:
 
 
 def handle(args, config) -> int:
-    from modules.cli.export_output import admit, ExportOutputError
-    # Establish both explicit input sides before resolve_sides can analyze.
-    try:
-        specs = [revision_diff.parse_side(value, label, source=args.source, tracked_only=args.tracked_only) for value, label in ((args.from_side, "from"), (args.to_side, "to"))]
-        admitted = admit(args.output, overwrite=True, runs=[s.run_directory for s in specs if s.kind == "existing_run"], sources=[args.source] if args.source else [], kind="diff")
-        return _handle(args, config, admitted)
-    except (ExportOutputError, ValueError) as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
-        return EXIT_USAGE
-
-
-def _handle(args, config, admitted) -> int:
     from modules import preflight
+    from modules.cli.export_output import ExportOutputError, admit
     from validation.artifact_io.errors import ArtifactStructureError
 
     try:
-        from_spec = revision_diff.parse_side(
-            args.from_side, "from", source=args.source,
-            tracked_only=args.tracked_only,
+        # Establish both input paths and protect existing evidence before a
+        # fresh measurement can start. Keep lazy ledger reads in this boundary.
+        specs = [
+            revision_diff.parse_side(value, label, source=args.source, tracked_only=args.tracked_only)
+            for value, label in ((args.from_side, "from"), (args.to_side, "to"))
+        ]
+        admitted = admit(
+            args.output, overwrite=True,
+            runs=[side.run_directory for side in specs if side.kind == "existing_run"],
+            sources=[args.source] if args.source else [], kind="diff",
         )
-        to_spec = revision_diff.parse_side(
-            args.to_side, "to", source=args.source,
-            tracked_only=args.tracked_only,
-        )
-    except ValueError as exc:
-        print(f"[ERROR] {exc}")
-        return EXIT_USAGE
-
-    try:
+        expected = _canonical_language(args.expected_language)
+        if args.expected_language and expected is None:
+            raise ValueError(f"Unsupported expected language: {args.expected_language}")
         left, right = resolve_sides(
-            from_spec, to_spec, config,
-            subject_key=args.subject_key,
-            expected_language=_canonical_language(args.expected_language),
-            architecture_type=args.architecture_type,
+            *specs, config, subject_key=args.subject_key,
+            expected_language=expected, architecture_type=args.architecture_type,
         )
+        admitted.protect_runs([left.run_directory, right.run_directory])
+        payload = revision_diff.build_diff(left, right, subject_override=args.subject_key)
+        qualification = (
+            revision_diff.render_qualification_dimension(left, right) if args.format == "text" else None
+        )
+        if args.output or args.format == "json":
+            rendered = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False)
+            if args.output:
+                admitted.write(rendered + "\n")
+        if args.format == "json":
+            print(rendered)
+        else:
+            print(render_text(payload))
+            print(qualification)
     except preflight.PreflightRefused as refusal:
         print(f"[REFUSED] {refusal.report.summary()}")
         return EXIT_PREFLIGHT_REFUSED
@@ -359,25 +387,11 @@ def _handle(args, config, admitted) -> int:
         print(render_refusal(refusal.reasons))
         return EXIT_INVALID_ARTIFACTS
     except ArtifactStructureError as exc:
-        print(f"[ERROR] {exc}")
+        print(f"[ERROR] {exc}", file=sys.stderr)
         return EXIT_INVALID_ARTIFACTS
-
-    admitted.protect_runs([left.run_directory, right.run_directory])
-    payload = revision_diff.build_diff(
-        left, right, subject_override=args.subject_key
-    )
-
-    if args.output:
-        admitted.write(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
-
-    if args.format == "json":
-        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
-    else:
-        print(render_text(payload))
-        # Text surface only: `revision_diff` output is
-        # `additionalProperties: false` and a new format version is outside the
-        # R0 schema inventory.
-        print(revision_diff.render_qualification_dimension(left, right))
+    except (ExportOutputError, ValueError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
     if not payload["comparability"]["comparable"]:
         return EXIT_REFUSED

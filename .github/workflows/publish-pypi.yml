@@ -1,5 +1,5 @@
 name: Prepare or publish Metrolith to PyPI
-run-name: Metrolith 4.0.1 | publish=${{ inputs.publish == true }} | ${{ github.sha }}
+run-name: Metrolith 4.1.0 | publish=${{ inputs.publish == true }} | ${{ github.sha }}
 
 on:
   workflow_dispatch:
@@ -83,8 +83,8 @@ jobs:
         with:
           name: metrolith-candidate-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/metrolith-candidate/dist/metrolith-4.0.1-py3-none-any.whl
-            ${{ runner.temp }}/metrolith-candidate/dist/metrolith-4.0.1.tar.gz
+            ${{ runner.temp }}/metrolith-candidate/dist/metrolith-4.1.0-py3-none-any.whl
+            ${{ runner.temp }}/metrolith-candidate/dist/metrolith-4.1.0.tar.gz
             ${{ runner.temp }}/metrolith-candidate/SHA256SUMS
             ${{ runner.temp }}/metrolith-candidate/candidate-manifest.json
           if-no-files-found: error
@@ -115,7 +115,7 @@ jobs:
           artifact-ids: ${{ needs.prepare.outputs.artifact-id }}
           path: candidate
           digest-mismatch: error
-      - name: Verify exact bytes and reviewed existing project and unused patch version
+      - name: Verify exact bytes and reviewed existing project and unused release version
         shell: bash
         env:
           EXPECTED_MANIFEST_SHA256: ${{ needs.prepare.outputs.manifest-sha256 }}
@@ -123,47 +123,61 @@ jobs:
         run: |
           set -euo pipefail
           cd candidate
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib, urllib.request, urllib.error, zipfile
+          python3 -I - <<'PY'
+          import email, hashlib, json, os, pathlib, urllib.request, urllib.error, zipfile
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
           root = pathlib.Path('.')
           data = (root / 'candidate-manifest.json').read_bytes()
-          assert hashlib.sha256(data).hexdigest() == os.environ['EXPECTED_MANIFEST_SHA256']
+          require(hashlib.sha256(data).hexdigest() == os.environ['EXPECTED_MANIFEST_SHA256'], 'manifest digest')
           manifest = json.loads(data)
-          assert manifest['source_sha'] == os.environ['SOURCE_SHA']
-          assert manifest['run_id'] == os.environ['GITHUB_RUN_ID']
-          assert manifest['run_attempt'] == os.environ['GITHUB_RUN_ATTEMPT']
-          assert manifest['project'] == 'metrolith' and manifest['version'] == '4.0.1'
-          expected = {'metrolith-4.0.1-py3-none-any.whl', 'metrolith-4.0.1.tar.gz'}
-          assert len(manifest['artifacts']) == 2
-          assert {a['filename'] for a in manifest['artifacts']} == expected
-          assert {p.name for p in (root / 'dist').iterdir()} == expected
+          require(manifest['repository'] == 'AliSajedifar/metrolith', 'repository')
+          require(manifest['source_sha'] == os.environ['SOURCE_SHA'], 'dispatch source')
+          require(manifest['run_id'] == os.environ['GITHUB_RUN_ID'], 'run ID')
+          require(manifest['run_attempt'] == os.environ['GITHUB_RUN_ATTEMPT'], 'run attempt')
+          require(manifest['project'] == 'metrolith' and manifest['version'] == '4.1.0', 'release identity')
+          for check in ('strict_twine', 'focused_regressions', 'installed_wheel_smoke', 'research_smoke'):
+              require(manifest['checks'][check] == 'passed', f'incomplete preparation: {check}')
+          expected = {'metrolith-4.1.0-py3-none-any.whl', 'metrolith-4.1.0.tar.gz'}
+          require(len(manifest['artifacts']) == 2, 'expected exactly two manifest entries')
+          require({a['filename'] for a in manifest['artifacts']} == expected, 'manifest filenames')
+          dist = root / 'dist'
+          require(not dist.is_symlink() and {p.name for p in dist.iterdir()} == expected, 'candidate files')
           lines = []
           for a in manifest['artifacts']:
-              p = root / 'dist' / a['filename']
-              assert p.is_file() and not p.is_symlink()
-              assert p.stat().st_size == a['size_bytes']
-              assert hashlib.sha256(p.read_bytes()).hexdigest() == a['sha256']
+              p = dist / a['filename']
+              require(p.is_file() and not p.is_symlink(), 'invalid artifact type')
+              require(p.stat().st_size == a['size_bytes'], 'artifact size')
+              require(hashlib.sha256(p.read_bytes()).hexdigest() == a['sha256'], 'artifact digest')
               lines.append(f"{a['sha256']}  dist/{a['filename']}\n")
-          assert (root / 'SHA256SUMS').read_text() == ''.join(lines)
-          with zipfile.ZipFile(root / 'dist/metrolith-4.0.1-py3-none-any.whl') as wheel:
-              description = wheel.read('metrolith-4.0.1.dist-info/METADATA').decode()
-              assert 'not yet published to PyPI' not in description, 'Review release copy before a new publishing run'
-          # This reviewed patch requires the authenticated published baseline.
-          # Never infer project ownership from a missing name or allow replacement.
-          with urllib.request.urlopen('https://pypi.org/pypi/metrolith/4.0.0/json', timeout=30) as response:
+          require((root / 'SHA256SUMS').read_text(encoding='ascii') == ''.join(lines), 'checksum list')
+          with zipfile.ZipFile(dist / 'metrolith-4.1.0-py3-none-any.whl') as wheel:
+              description = wheel.read('metrolith-4.1.0.dist-info/METADATA').decode('utf-8')
+              metadata = email.message_from_string(description)
+              require(metadata['Name'] == 'metrolith' and metadata['Version'] == '4.1.0', 'wheel metadata')
+              require('not yet published to PyPI' not in description, 'review release copy')
+          # Authenticate the prior release before checking whether the candidate is unused.
+          with urllib.request.urlopen('https://pypi.org/pypi/metrolith/4.0.1/json', timeout=30) as response:
               baseline = json.load(response)
-          assert baseline['info']['name'] == 'metrolith' and baseline['info']['version'] == '4.0.0'
-          assert {f['filename']: f['digests']['sha256'] for f in baseline['urls']} == {
-              'metrolith-4.0.0-py3-none-any.whl': 'bddeca14d71485529f54c5639c43d0ba193694a45a011b93336751ac85c38a5a',
-              'metrolith-4.0.0.tar.gz': '0c93efa7485c5a2a38ae5904069e8abbd2a5fadeec1a72b781248f6df955c95f'}
-          url = 'https://pypi.org/pypi/metrolith/4.0.1/json'
+          require(baseline['info']['name'] == 'metrolith' and baseline['info']['version'] == '4.0.1', 'baseline')
+          published = {
+              'metrolith-4.0.1-py3-none-any.whl': 'f4e62135b24aa1c3a932776844e960a76e66b10133f16af3570980f8fe29172d',
+              'metrolith-4.0.1.tar.gz': '002468f5663b019251e09ce8cdfb68242efd46520519c06f2ca1c73b2939ff7f',
+          }
+          files = baseline['urls']
+          require(len(files) == len(published) and all(f['yanked'] is False for f in files), 'baseline files')
+          require({f['filename']: f['digests']['sha256'] for f in files} == published, 'baseline digests')
+          url = 'https://pypi.org/pypi/metrolith/4.1.0/json'
           try:
               with urllib.request.urlopen(url, timeout=30):
-                  raise RuntimeError('4.0.1 already exists; no upload or automatic retry permitted')
+                  raise RuntimeError('4.1.0 already exists. Stop for owner review.')
           except urllib.error.HTTPError as error:
-              if error.code != 404:
+              if error.code != 404 or error.geturl() != url:
                   raise
-              print('4.0.1 is absent; existing project baseline authenticated')
+              print('4.1.0 is absent and the published 4.0.1 artifacts match.')
           PY
           sha256sum --check --strict SHA256SUMS
       - name: Publish the reviewed bytes through PyPI Trusted Publishing

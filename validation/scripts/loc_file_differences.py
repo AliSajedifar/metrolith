@@ -6,9 +6,14 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
-from modules.core_metrics import ParserRegistry, _analyze_file
+if not __package__:
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from validation.artifact_io.names import artifact_slug
+from validation.scripts.observed_file_metrics import FileObservations
 
 
 def normalize_location(location: str, scope: Path) -> str:
@@ -18,7 +23,7 @@ def normalize_location(location: str, scope: Path) -> str:
     except ValueError:
         normalized = location.replace("\\", "/")
         marker = scope.name + "/"
-        return normalized.split(marker, 1)[-1] if marker in normalized else normalized
+        return normalized.split(marker, 1)[-1] if marker in normalized else normalized.removeprefix("./")
 
 
 def main() -> None:
@@ -32,7 +37,7 @@ def main() -> None:
     analysis = json.loads((run_dir / "analysis.json").read_text(encoding="utf-8"))
     differences = []
     for result in analysis:
-        slug = f"{result['repository_owner']}__{result['repository_name']}"
+        slug = artifact_slug(result)
         inventory = json.loads((run_dir / "file_inventory" / f"{slug}.json").read_text(encoding="utf-8"))
         scope = loc_dir / "exact_included_scopes" / slug
         raw = json.loads((loc_dir / "raw_scc_json" / f"{slug}.json").read_text(encoding="utf-8"))
@@ -40,20 +45,19 @@ def main() -> None:
             normalize_location(item["Location"], scope): item
             for language in raw for item in language.get("Files", [])
         }
-        registry = ParserRegistry()
+        observations = FileObservations(run_dir, result)
         for record in inventory["files"]:
             if not record["included_in_metrics"]:
                 continue
             path = record["relative_path"]
-            source = (scope / Path(path)).read_bytes()
-            observed = _analyze_file(
-                SimpleNamespace(detected_language=record["detected_language"], extension=record["extension"]),
-                source, registry,
-            )
-            arch_code = observed.loc["code_lines"] if observed.loc is not None else None
+            source = (scope / path).resolve(strict=True)
+            if not source.is_relative_to(scope.resolve()):
+                raise ValueError(f"{path}: included file is outside the recorded scope")
+            observed = observations.read(record, source.read_bytes())
+            arch_code = observed["lines_of_code"]
             scc_item = scc_files.get(path)
             scc_code = scc_item.get("Code") if scc_item else None
-            if arch_code != scc_code:
+            if arch_code is None or scc_code is None or arch_code != scc_code:
                 differences.append({
                     "repository_url": result["repository_url"],
                     "commit_sha": result["acquisition"]["analyzed_commit_sha"],
@@ -63,10 +67,11 @@ def main() -> None:
                     "scc_code_lines": scc_code,
                     "signed_difference_scc_minus_arch": None if arch_code is None or scc_code is None else scc_code - arch_code,
                     "absolute_difference": None if arch_code is None or scc_code is None else abs(scc_code - arch_code),
-                    "arch_parser_status": observed.status,
-                    "arch_parser_error": observed.error,
+                    "observation": observed["observation"],
+                    "arch_parser_status": observed["status"],
+                    "arch_parser_error": observed["error"],
                 })
-    differences.sort(key=lambda item: (-(item["absolute_difference"] or -1), item["repository_url"], item["path"]))
+    differences.sort(key=lambda item: (-(item["absolute_difference"] or -1), item["repository_url"] or "", item["path"]))
     payload = {"difference_file_count": len(differences), "differences": differences}
     rendered = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     if args.output:

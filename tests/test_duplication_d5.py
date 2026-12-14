@@ -249,7 +249,7 @@ def test_validator_mutations_reject_order_path_timing_random_id_and_failed_zero(
         validate_duplication_document(collapsed)
 
 
-def test_cli_output_overwrite_timings_and_stdout_separation(tmp_path, capsys):
+def test_cli_output_overwrite_timings_and_stdout_separation(tmp_path, capsys, monkeypatch):
     source = tmp_path / "subject"
     source.mkdir()
     _clone_source(source)
@@ -290,8 +290,21 @@ def test_cli_output_overwrite_timings_and_stdout_separation(tmp_path, capsys):
             "--overwrite",
         ]
     )
+    monkeypatch.setenv("METROLITH_MAX_SOURCE_FILE_SIZE", "1")
     assert duplication_command.handle(overwrite) == duplication_command.EXIT_OK
     assert capsys.readouterr().out == ""
+    limited = json.loads(destination.read_bytes())
+    assert limited["provenance"]["maximum_source_file_size_bytes"] == 1
+    assert limited["status"] == FAILED
+    assert limited["counts"]["lexical"]["group_count"] is None
+
+    override = parser.parse_args([
+        "duplication", str(source), "--format", "json", "--max-source-file-size", "4096",
+    ])
+    assert duplication_command.handle(override) == duplication_command.EXIT_OK
+    recovered = json.loads(capsys.readouterr().out)
+    assert recovered["provenance"]["maximum_source_file_size_bytes"] == 4096
+    assert recovered["counts"] == json.loads(saved)["counts"]
 
 
 def test_cli_invalid_arguments_and_source_modes(tmp_path, capsys):
@@ -340,6 +353,12 @@ def test_cli_revision_and_tracked_only_use_existing_snapshot_semantics(tmp_path,
     assert revision_document["source"]["mode"] == "local_git_revision"
     assert revision_document["source"]["resolved_revision"] == revision
     assert revision_document["counts"]["lexical"]["group_count"] == 0
+    revision_document["source"]["resolved_revision"] = "a" * 64
+    validate_duplication_document(revision_document)
+    for malformed in ("a" * 39, "b" * 63, 10**39):
+        revision_document["source"]["resolved_revision"] = malformed
+        with pytest.raises(DuplicationOutputError, match="resolved_revision"):
+            validate_duplication_document(revision_document)
 
     worktree_args = parser.parse_args(
         ["duplication", str(repository), "--format", "json"]

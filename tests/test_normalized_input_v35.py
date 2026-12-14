@@ -6,7 +6,8 @@ frozen and retry artifacts must be derivable from it.
 """
 
 import csv
-import json
+import hashlib
+import shutil
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -15,7 +16,7 @@ from unittest.mock import patch
 
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from modules.normalized_input import (
     DISPOSITION_FAILED_ACQUISITION,
     DISPOSITION_SKIPPED_DISABLED,
@@ -44,6 +45,31 @@ def spec(url, *, enabled=True, sha=None, line=2, file="repositories.csv", notes=
 
 
 class PopulationCompletenessTests(unittest.TestCase):
+    def test_local_subjects_are_distinct_and_results_are_matched_independent_of_order(self):
+        from modules.normalized_input import apply_results
+
+        with tempfile.TemporaryDirectory() as root:
+            subjects = []
+            for name in ("left", "right"):
+                path = Path(root) / name
+                path.mkdir()
+                subjects.append(RepositorySpec(url="", architecture_type="unknown",
+                                               local_path=str(path), subject_key=name))
+            result = normalize_specs([*subjects, subjects[0]])
+        self.assertEqual(len(result.executing_rows()), 2)
+        apply_results(result, [
+            {"subject_key": "right", "analysis_status": "failed",
+             "acquisition": {"commit_verification_status": "failed"}},
+            {"subject_key": "left", "analysis_status": "complete",
+             "acquisition": {"analyzed_commit_sha": SHA_A, "commit_verification_status": "verified"}},
+        ])
+        self.assertEqual([row.execution_disposition for row in result.rows],
+                         ["executed", "failed_acquisition", "skipped_duplicate"])
+        self.assertEqual(result.rows[0].analyzed_sha, SHA_A)
+        self.assertEqual(result.rows[1].commit_verification_state, "not_evaluable")
+        self.assertEqual(derive_frozen_rows(result), [])
+        self.assertEqual(derive_retry_rows(result), [])
+
     def test_disabled_rows_are_retained(self):
         result = normalize_specs([
             spec("https://github.com/acme/one", line=2),
@@ -89,25 +115,32 @@ class PopulationCompletenessTests(unittest.TestCase):
             [row.original_row_index for row in result.rows], [0, 1, 2]
         )
 
-    def test_multi_file_input_keeps_each_file_identity(self):
-        result = normalize_specs(
-            [
-                spec("https://github.com/acme/one", file="mono.csv", line=2),
-                spec("https://github.com/acme/two", file="micro.csv", line=2),
-            ],
-            source_files={"mono.csv": "1" * 64, "micro.csv": "2" * 64},
-        )
-        identities = {row.source_input_file_id for row in result.rows}
-        self.assertEqual(identities, {"mono.csv", "micro.csv"})
-        hashes = {row.source_input_file_sha256 for row in result.rows}
-        self.assertEqual(hashes, {"1" * 64, "2" * 64})
+    def test_same_named_csv_files_keep_distinct_portable_hashes_and_physical_lines(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        files = []
+        for source in ("one", "two"):
+            path = root / source / "repos.csv"
+            path.parent.mkdir()
+            path.write_bytes((
+                '\ufeffurl,notes\r\n'
+                f'https://github.com/acme/{source},"first\r\nsecond"\r\n'
+                '\r\n'
+                f'https://github.com/acme/{source}-extra,more\r\n'
+            ).encode("utf-8"))
+            files.append(path)
 
-    def test_aggregate_hash_is_order_independent_and_content_sensitive(self):
-        forward = normalize_specs([], source_files={"a.csv": "1" * 64, "b.csv": "2" * 64})
-        reverse = normalize_specs([], source_files={"b.csv": "2" * 64, "a.csv": "1" * 64})
-        changed = normalize_specs([], source_files={"a.csv": "1" * 64, "b.csv": "3" * 64})
+        forward = normalize_input_files(files)
+        reverse = normalize_input_files(reversed(files))
         self.assertEqual(forward.aggregate_hash, reverse.aggregate_hash)
-        self.assertNotEqual(forward.aggregate_hash, changed.aggregate_hash)
+        self.assertEqual(set(forward.source_files), {"repos.csv#1", "repos.csv#2"})
+        self.assertEqual([row.original_input_line for row in forward.rows], [2, 5, 2, 5])
+        self.assertEqual(
+            [row.source_input_file_sha256 for row in forward.rows],
+            [hashlib.sha256(path.read_bytes()).hexdigest() for path in files for _ in range(2)],
+        )
+        self.assertEqual(forward.rows[0].notes, "first\r\nsecond")
+        files[0].write_bytes(files[0].read_bytes().replace(b"more", b"changed"))
+        self.assertNotEqual(forward.aggregate_hash, normalize_input_files(files).aggregate_hash)
 
     def test_no_absolute_path_is_stored_in_a_portable_field(self):
         private_path = Path(tempfile.gettempdir()).resolve() / "secret" / "place" / "repositories.csv"
@@ -237,17 +270,18 @@ class ReconciliationTests(unittest.TestCase):
 class EndToEndLedgerTests(unittest.TestCase):
     """The ledger must actually be emitted by a real run."""
 
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.repo = self.root / "fixture"
-        self.repo.mkdir()
-        (self.repo / "app.py").write_text(
+        cls.addClassCleanup(temporary.cleanup)
+        cls.root = Path(temporary.name)
+        cls.repo = cls.root / "fixture"
+        cls.repo.mkdir()
+        (cls.repo / "app.py").write_text(
             "class App:\n    def run(self):\n        return 1\n", encoding="utf-8"
         )
-        self.input = self.root / "repositories.csv"
-        self.input.write_text(
+        cls.input = cls.root / "repositories.csv"
+        cls.input.write_text(
             "url,architecture_type,expected_language,commit_sha,enabled,notes\n"
             f"https://github.com/acme/mono,monolith,Python,{SHA_A},true,one\n"
             f"https://github.com/acme/micro,microservices,Python,{SHA_B},true,two\n"
@@ -256,12 +290,16 @@ class EndToEndLedgerTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        # The assertions below only read this completed run.
+        cls.run_path = cls._build_run()
+
+    @classmethod
     @contextmanager
-    def _acquire(self, spec_, config, mode="latest", progress=None):
+    def _acquire(cls, spec_, config, mode="latest", progress=None):
         del config, mode, progress
         sha = SHA_A if spec_.repository_name == "mono" else SHA_B
         yield AcquiredRepository(
-            self.repo,
+            cls.repo,
             AcquisitionRecord(
                 repository_url=spec_.url,
                 repository_owner=spec_.owner,
@@ -280,19 +318,20 @@ class EndToEndLedgerTests(unittest.TestCase):
             ),
         )
 
-    def _run(self):
+    @classmethod
+    def _build_run(cls):
         config = AnalysisConfig.from_env(
-            output_root=self.root / "output",
-            cache_root=self.root / "cache",
-            temporary_directory=self.root / "temp",
+            output_root=cls.root / "output",
+            cache_root=cls.root / "cache",
+            temporary_directory=cls.root / "temp",
             workers=1,
         )
         with (
-            patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner.acquire_repository", cls._acquire),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             summary = run_benchmark(
-                [self.input], config, "offline", command_line_arguments=["test"]
+                [cls.input], config, "offline", command_line_arguments=["test"]
             )
         return Path(summary["run_directory"])
 
@@ -301,36 +340,30 @@ class EndToEndLedgerTests(unittest.TestCase):
             return list(csv.DictReader(handle))
 
     def test_normalized_input_is_emitted_with_the_contract_columns(self):
-        run = self._run()
+        run = self.run_path
         path = run / "normalized_input.csv"
         self.assertTrue(path.is_file(), "normalized_input.csv must be a mandatory artifact")
         with path.open(encoding="utf-8", newline="") as handle:
             header = next(csv.reader(handle))
         self.assertEqual(tuple(header), NORMALIZED_INPUT_COLUMNS)
 
-    def test_every_accepted_source_row_is_present(self):
-        rows = self._ledger(self._run())
-        # Four source rows: two executed, one disabled, one identical duplicate.
-        self.assertEqual(len(rows), 4)
-        self.assertEqual(
-            sorted(row["original_row_index"] for row in rows), ["0", "1", "2", "3"]
-        )
+    def test_native_ledger_preserves_every_source_row_and_disposition(self):
+        from validation.artifact_io.reader import open_run
+        from validation.artifact_io.schema_store import validate_document
 
-    def test_disabled_and_duplicate_rows_survive_into_the_artifact(self):
-        rows = {row["original_row_index"]: row for row in self._ledger(self._run())}
-        self.assertEqual(rows["2"]["normalized_enabled"], "FALSE")
-        self.assertEqual(rows["2"]["execution_disposition"], "skipped_disabled")
-        self.assertEqual(rows["3"]["duplicate_classification"], "identical_duplicate")
-        self.assertEqual(rows["3"]["duplicate_representative_source_row"], "0")
-
-    def test_requested_sha_survives_into_the_artifact(self):
-        rows = self._ledger(self._run())
-        by_url = {row["canonical_url"]: row for row in rows if row["requested_sha"]}
-        self.assertEqual(by_url["https://github.com/acme/mono"]["requested_sha"], SHA_A)
+        rows = open_run(self.run_path).normalized_input
+        self.assertEqual([row["original_row_index"] for row in rows], [0, 1, 2, 3])
+        self.assertEqual([row["requested_sha"] for row in rows], [SHA_A, SHA_B, None, SHA_A])
+        self.assertFalse(rows[2]["normalized_enabled"])
+        self.assertEqual(rows[2]["execution_disposition"], "skipped_disabled")
+        self.assertEqual(rows[3]["duplicate_classification"], "identical_duplicate")
+        self.assertEqual(rows[3]["duplicate_representative_source_row"], 0)
+        for row in rows:
+            with self.subTest(index=row["original_row_index"]):
+                self.assertEqual(validate_document("normalized_input_row", dict(row), "normalized_input.csv"), [])
 
     def test_frozen_artifact_is_derivable_from_the_ledger(self):
-        run = self._run()
-        from modules.normalized_input import normalize_specs as _n
+        run = self.run_path
 
         with (run / "repositories_frozen.csv").open(encoding="utf-8", newline="") as handle:
             emitted = list(csv.DictReader(handle))
@@ -345,47 +378,45 @@ class EndToEndLedgerTests(unittest.TestCase):
             {row["url"]: row["commit_sha"] for row in emitted}, analyzed
         )
 
-    def test_ledger_counts_reconcile_with_the_manifest(self):
-        run = self._run()
-        manifest = json.loads((run / "run_manifest.json").read_text(encoding="utf-8"))
-        rows = self._ledger(run)
-        self.assertEqual(manifest["input_row_count"], len(rows))
-        self.assertEqual(
-            manifest["skipped_disabled_count"],
-            sum(1 for row in rows if row["normalized_enabled"] == "FALSE"),
-        )
-        self.assertEqual(
-            manifest["duplicate_rows_dropped"],
-            sum(1 for row in rows if row["duplicate_classification"] == "identical_duplicate"),
-        )
+    def test_validation_and_reproduction_reconcile_the_entire_population(self):
+        from modules.cli.reproduce_command import STATE_COMPATIBLE, STATE_INVALID, preflight
+        from validation.artifact_io.reader import open_run
+        from validation.scripts.validate_outputs import validate_run
 
-    def test_ledger_validates_against_the_packaged_schema(self):
-        from validation.artifact_io import schema_store
-        from validation.artifact_io.contracts import contract_for
-        from validation.artifact_io.strict_csv import read_rows
-
-        run = self._run()
-        rows = read_rows(
-            run / "normalized_input.csv", "normalized_input.csv",
-            contract_for("normalized_input.csv", "1.5.0"),
-        )
-        self.assertEqual(len(rows), 4)
-        for row in rows:
-            violations = schema_store.validate_document(
-                "normalized_input_row", _jsonable(row), "normalized_input.csv"
-            )
-            self.assertEqual([str(item) for item in violations], [])
-
-
-def _jsonable(row):
-    """Drop unavailable cells so schema optionality is exercised honestly."""
-    from validation.artifact_io.strict_csv import JSON_NULL
-
-    return {
-        name: (None if value is JSON_NULL else value)
-        for name, value in row.items()
-        if value is not None
-    }
+        run = shutil.copytree(self.run_path, self.root / "damaged")
+        original = self._ledger(run)
+        report = validate_run(run)
+        self.assertTrue(report["passed"], report["failures"])
+        self.assertEqual(preflight(open_run(run))["assurance_state"], STATE_COMPATIBLE)
+        for label, change in (
+            ("truncated", lambda rows: rows.pop()),
+            ("lost disabled row", lambda rows: rows.pop(2)),
+            ("repeated index", lambda rows: rows[1].update(original_row_index="0")),
+            ("different subject", lambda rows: rows[1].update(subject_key="other")),
+            ("new locator", lambda rows: rows[1].update(canonical_url="https://github.com/acme/other")),
+            ("missing locator", lambda rows: rows[1].update(canonical_url="")),
+            ("different SHA", lambda rows: rows[1].update(analyzed_sha=SHA_A)),
+            ("different resolved SHA", lambda rows: rows[1].update(resolved_sha=SHA_A)),
+            ("contradictory verification", lambda rows: rows[1].update(commit_verification_state="mismatch")),
+            ("failed acquisition", lambda rows: rows[1].update(acquisition_outcome="failed")),
+            ("originally disabled", lambda rows: rows[1].update(original_enabled="FALSE")),
+            ("disabled with SHA", lambda rows: rows[2].update(analyzed_sha=SHA_A)),
+            ("spurious representative", lambda rows: rows[1].update(duplicate_representative_source_row="0")),
+            ("wrong metadata", lambda rows: rows[1].update(expected_language="Java")),
+            ("wrong duplicate", lambda rows: rows[3].update(duplicate_representative_source_row="1")),
+            ("changed disposition", lambda rows: rows[1].update(execution_disposition="not_attempted")),
+        ):
+            with self.subTest(case=label):
+                rows = [dict(row) for row in original]
+                change(rows)
+                with (run / "normalized_input.csv").open("w", encoding="utf-8", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=NORMALIZED_INPUT_COLUMNS)
+                    writer.writeheader()
+                    writer.writerows(rows)
+                report = validate_run(run)
+                self.assertFalse(report["passed"])
+                self.assertIn("normalized_input.csv", " ".join(report["failures"]))
+                self.assertEqual(preflight(open_run(run))["assurance_state"], STATE_INVALID)
 
 
 if __name__ == "__main__":  # pragma: no cover

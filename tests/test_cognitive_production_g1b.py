@@ -236,12 +236,14 @@ class ScopeBoundaryTests(unittest.TestCase):
     the line that still holds.
     """
 
-    def test_the_value_is_persisted_under_artifact_1_10(self):
+    def test_cognitive_columns_match_the_active_and_historical_contracts(self):
         from modules.callable_ledger import CALLABLE_COLUMNS
-        from modules.config import ARTIFACT_SCHEMA_VERSION
+        from validation.artifact_io.schema_store import load_schema, schema_name_for
 
         self.assertIn("cognitive_complexity", CALLABLE_COLUMNS)
-        self.assertEqual(ARTIFACT_SCHEMA_VERSION, "1.12.0")
+        self.assertIn("cognitive_complexity", load_schema("callable_row")["properties"])
+        old = load_schema(schema_name_for("callable_row", "1.9.0"))
+        self.assertNotIn("cognitive_complexity", old["properties"])
 
     def test_complexity_contract_2_exists_and_metric_contract_did_not_move(self):
         from modules.config import (

@@ -45,18 +45,18 @@ nine did.
 
 from __future__ import annotations
 
-import os
-
 import ast
 import json
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
+
+from validation.differential.reference.environment import DEFAULT_ROOT, PYTHON_PATH
 
 FAMILY_COMPOUND_DOCUMENTED = "compound_documented_definition_divergence"
 
-PYREF = Path(os.environ.get("ARCHLENS_DIFFVAL_REFS", ".metrolith-reference")) / 'pyref/Scripts/python.exe'
+PYREF = DEFAULT_ROOT / PYTHON_PATH
 
 #: One neutralizer per documented Python divergence, with the ID it evidences.
 #: `D25`/`D26` share a neutralizer because both are properties of the same

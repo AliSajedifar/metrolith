@@ -183,7 +183,7 @@ class OfflineCacheReadinessTests(unittest.TestCase):
 
     def _git(self, *arguments: str, cwd: Path) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["git", *arguments], cwd=str(cwd), capture_output=True, text=True, timeout=60
+            ["git", *arguments], cwd=str(cwd), capture_output=True, text=True, timeout=60, check=True
         )
 
     def _mirror_with_commit(self, url: str) -> str:
@@ -196,6 +196,8 @@ class OfflineCacheReadinessTests(unittest.TestCase):
         # same second by the same author produce the *same* SHA, which would
         # make the unrelated-mirror test pass for the wrong reason.
         (work / "file.txt").write_text(f"{url}\n", encoding="utf-8")
+        (work / "app.py").write_bytes(b"def f(): return 1\n")
+        (work / "large.py").write_bytes(b"value = 1\n" * 100)
         self._git("init", "-q", cwd=work)
         self._git("config", "user.email", "t@example.com", cwd=work)
         self._git("config", "user.name", "t", cwd=work)
@@ -205,24 +207,66 @@ class OfflineCacheReadinessTests(unittest.TestCase):
 
         mirror = cache_path_for_url(self.cache, url)
         self._git("clone", "-q", "--bare", str(work), str(mirror), cwd=self.root)
+        self._git("remote", "set-url", "origin", url, cwd=mirror)
         return sha
 
-    def _view(self, url: str, sha: str):
-        from types import SimpleNamespace
+    def test_offline_execution_restores_scope_and_uses_the_selected_mirror(self):
+        import io
+        import json
+        import os
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest.mock import patch
 
-        return SimpleNamespace(
-            manifest={"effective_configuration": {"cache_root": str(self.cache)}},
-            repositories=[
-                {"repository_url": url, "acquisition": {"analyzed_commit_sha": sha}}
-            ],
-        )
+        from modules.benchmark_runner import run_benchmark
+        from modules.config import AnalysisConfig
+        from modules.cli.validate_command import schema_only_report
+        from modules.repository_input import RepositorySpec
+        from pipeline import build_cli
+        from validation.scripts.validate_outputs import semantic_payload
 
-    def test_commit_in_its_own_mirror_passes(self):
         if shutil.which("git") is None:
             self.skipTest("git is unavailable")
         sha = self._mirror_with_commit(self.url)
-        check = reproduce_command._offline_cache_check(self._view(self.url, sha))
-        self.assertEqual(check["outcome"], reproduce_command.PASSED, check["detail"])
+        config = AnalysisConfig.from_env(
+            workspace=self.root, cache_root=self.cache, max_source_file_size_bytes=100,
+            full_inventory=True, workers=1,
+        )
+        source = run_benchmark(
+            repository_specs=[RepositorySpec(url=self.url, architecture_type="unknown", commit_sha=sha)],
+            acquisition_mode="offline", config=config, single_repository=True,
+        )
+        run = Path(source["run_directory"])
+        cache = self.root / "relocated"
+        self.cache.rename(cache)
+        args = build_cli(for_command="reproduce").parse_args([
+            "reproduce", str(run), "--format", "json", "--execute", "--mode", "offline",
+            "--scope", "full", "--cache-root", str(cache), "--output-root", str(self.root / "new"),
+        ])
+        output, diagnostics = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"METROLITH_HOME": str(self.root / "isolated")}), \
+                redirect_stdout(output), redirect_stderr(diagnostics):
+            code = reproduce_command.handle(args)
+        self.assertEqual(code, 0, diagnostics.getvalue() + output.getvalue())
+        payload = json.loads(output.getvalue())
+        checks = {item["check"]: item["outcome"] for item in payload["checks"]}
+        self.assertEqual(checks["offline_cache_readiness"], reproduce_command.PASSED)
+        self.assertIs(payload["network_used"], False)
+        self.assertTrue(payload["executed"])
+        self.assertFalse(self.cache.exists())
+        rerun = Path(payload["reproduction_run_directory"])
+        view = open_run(rerun)
+        before, after = open_run(run).repositories[0], view.repositories[0]
+        self.assertEqual(before["analysis_status"], "partial")
+        self.assertEqual(after["subject_key_basis"], "remote_locator")
+        self.assertEqual(after["analysis_scope_hash"], before["analysis_scope_hash"])
+        self.assertEqual(after["acquisition"]["analyzed_commit_sha"], sha)
+        settings = view.manifest["effective_configuration"]
+        self.assertTrue(settings["full_inventory"])
+        self.assertEqual(settings["max_source_file_size_bytes"], 100)
+        self.assertEqual(semantic_payload(run), semantic_payload(rerun))
+        schema = schema_only_report(rerun)
+        self.assertTrue(schema["passed"], schema["violations"])
+        self.assertTrue(schema["satisfies_current_schema"])
 
     def test_commit_only_in_an_unrelated_mirror_does_not_pass(self):
         """A commit elsewhere in the cache does not make this repository ready."""
@@ -231,11 +275,11 @@ class OfflineCacheReadinessTests(unittest.TestCase):
         sha = self._mirror_with_commit(self.other)
         # The requested repository has a mirror, but not that commit.
         self._mirror_with_commit(self.url)
-        check = reproduce_command._offline_cache_check(self._view(self.url, sha))
+        check = reproduce_command._offline_cache_check(self.cache, {self.url: sha})
         self.assertEqual(check["outcome"], reproduce_command.FAILED, check["detail"])
 
     def test_absent_mirror_is_not_evaluable_rather_than_failed(self):
-        check = reproduce_command._offline_cache_check(self._view(self.url, "a" * 40))
+        check = reproduce_command._offline_cache_check(self.cache, {self.url: "a" * 40})
         self.assertEqual(check["outcome"], reproduce_command.NOT_EVALUABLE, check["detail"])
 
 

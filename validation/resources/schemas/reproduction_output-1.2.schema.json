@@ -1,0 +1,298 @@
+{
+  "$id": "https://archlens.dev/schemas/reproduction_output-1.2.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Read-only reproducibility assessment or observed execution of a selected, pinned population. The assurance state refers to the original run. Execution success is reported separately.",
+  "properties": {
+    "assurance_state": {
+      "description": "A recorded revision alone cannot establish evaluator or environment equality.",
+      "enum": [
+        "exact_environment_ready",
+        "compatible_reexecution_ready",
+        "resolved_subset_only",
+        "not_reproducible",
+        "invalid_artifacts"
+      ]
+    },
+    "blockers": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "check": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "check",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "checks": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "check": {
+            "type": "string"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "enum": [
+              "passed",
+              "failed",
+              "not_evaluable",
+              "advisory"
+            ]
+          }
+        },
+        "required": [
+          "check",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "executed": {
+      "type": "boolean",
+      "description": "True only after a successful reproduction. Use execution_attempted to identify an unsuccessful attempt."
+    },
+    "execution_attempted": {
+      "description": "Whether execution was actually attempted. Preflight is read-only by contract and always reports false.",
+      "type": "boolean"
+    },
+    "execution_error": {
+      "description": "Why execution failed, or null when it did not fail.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "large_run_confirmed": {
+      "type": "boolean"
+    },
+    "mode": {
+      "enum": [
+        "offline",
+        "frozen",
+        null
+      ],
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "network_authorized": {
+      "type": "boolean"
+    },
+    "network_used": {
+      "description": "Whether the network was actually used, as observed rather than as authorized. Distinct from network_authorized on purpose.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "output_root": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "output_root_created": {
+      "description": "Whether reproduction created its output root.",
+      "type": "boolean"
+    },
+    "reproduction_format_version": {
+      "const": "1.2.0"
+    },
+    "reproduction_run_directory": {
+      "description": "Directory of the reproduction run, or null if none.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reproduction_status": {
+      "description": "Terminal status of the reproduction run, or null.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "run_id": {
+      "minLength": 1,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "scope": {
+      "enum": [
+        "full_normalized_population",
+        "resolved_subset",
+        "explicit_repository_selection",
+        null
+      ],
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "selected_repository_count": {
+      "description": "Number of selected repositories, or null during preflight.",
+      "minimum": 1,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "workers": {
+      "minimum": 1,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "wrote_anything": {
+      "description": "An output root or reproduction directory was observed during execution.",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "assurance_state",
+    "blockers",
+    "checks",
+    "executed",
+    "execution_attempted",
+    "execution_error",
+    "large_run_confirmed",
+    "mode",
+    "network_authorized",
+    "network_used",
+    "output_root",
+    "output_root_created",
+    "reproduction_format_version",
+    "reproduction_run_directory",
+    "reproduction_status",
+    "run_id",
+    "scope",
+    "selected_repository_count",
+    "workers",
+    "wrote_anything"
+  ],
+  "title": "ArchLens reproduction output 1.1",
+  "type": "object",
+  "if": {
+    "properties": {
+      "execution_attempted": {
+        "const": false
+      }
+    }
+  },
+  "then": {
+    "properties": {
+      "executed": {
+        "const": false
+      },
+      "execution_error": {
+        "const": null
+      },
+      "mode": {
+        "const": null
+      },
+      "network_authorized": {
+        "const": false
+      },
+      "network_used": {
+        "const": false
+      },
+      "output_root": {
+        "const": null
+      },
+      "output_root_created": {
+        "const": false
+      },
+      "reproduction_run_directory": {
+        "const": null
+      },
+      "reproduction_status": {
+        "const": null
+      },
+      "scope": {
+        "const": null
+      },
+      "selected_repository_count": {
+        "const": null
+      },
+      "workers": {
+        "const": null
+      },
+      "wrote_anything": {
+        "const": false
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "mode": {
+        "type": "string"
+      },
+      "scope": {
+        "type": "string"
+      },
+      "selected_repository_count": {
+        "type": "integer"
+      },
+      "workers": {
+        "type": "integer"
+      },
+      "output_root": {
+        "type": "string"
+      }
+    },
+    "if": {
+      "properties": {
+        "executed": {
+          "const": true
+        }
+      }
+    },
+    "then": {
+      "properties": {
+        "execution_error": {
+          "type": "null"
+        },
+        "reproduction_run_directory": {
+          "type": "string"
+        },
+        "reproduction_status": {
+          "enum": [
+            "completed",
+            "completed_with_errors"
+          ]
+        },
+        "wrote_anything": {
+          "const": true
+        }
+      }
+    },
+    "else": {
+      "properties": {
+        "execution_error": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

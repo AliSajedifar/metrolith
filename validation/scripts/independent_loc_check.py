@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -13,6 +12,8 @@ if __package__:
     from .independent_inventory_check import BatchReader, cache_for, tree_entries
 else:
     from independent_inventory_check import BatchReader, cache_for, tree_entries
+
+from validation.artifact_io.names import artifact_slug
 
 
 LANGUAGE_NAMES = {
@@ -43,7 +44,7 @@ def main() -> None:
     comparisons = []
     commands = []
     for result in analysis:
-        slug = f"{result['repository_owner']}__{result['repository_name']}"
+        slug = artifact_slug(result)
         url = result["repository_url"]
         sha = result["acquisition"]["analyzed_commit_sha"]
         cache = cache_for(cache_root, url)

@@ -63,7 +63,6 @@ from validation.differential.cognitive_definitions import (
 )
 from validation.differential.cognitive_zero_suppression import (
     ABSENCE_INFERRED_ZERO,
-    ABSENCE_NOT_EVALUABLE,
     ABSENCE_REFERENCE_MISSING,
     SuppressionProbe,
     interpret_absence,

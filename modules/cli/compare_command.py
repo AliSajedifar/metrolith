@@ -26,8 +26,10 @@ Absence of evidence is never reported as absence of difference.
 from __future__ import annotations
 
 import json
-from pathlib import Path
-from typing import Any, Mapping, Sequence
+import sys
+from typing import Any, Mapping
+
+from modules.subject import subject_key_of
 
 EXIT_EQUAL = 0
 EXIT_DIFFERENT = 1
@@ -72,7 +74,7 @@ def add_explain_arguments(parser) -> None:
     parser.add_argument("--format", choices=("text", "json"), default="text")
     parser.add_argument(
         "--repo", dest="repository",
-        help="Restrict the explanation to one repository, matched on canonical URL",
+        help="Restrict the explanation to one repository, matched by subject key or URL",
     )
 
 
@@ -82,7 +84,7 @@ def handle(args) -> int:
 
     directories = list(args.run_directories)
     if len(directories) != 2:
-        print("[ERROR] compare --explain accepts exactly two run directories")
+        print("[ERROR] compare --explain accepts exactly two run directories", file=sys.stderr)
         return EXIT_USAGE
 
     # Reading is lazy, so a malformed optional artifact surfaces during
@@ -92,20 +94,23 @@ def handle(args) -> int:
     try:
         left = open_run(directories[0])
         right = open_run(directories[1])
+        selector = getattr(args, "repository", None)
+        # Both output formats must see the same structural evidence.
+        for view in (left, right):
+            view.benchmark_qualification
         payload = build_comparison(
-            left, right, repository=getattr(args, "repository", None)
+            left, right, repository=selector
         )
     except ArtifactStructureError as exc:
-        print(f"[ERROR] {exc}")
+        print(f"[ERROR] {exc}", file=sys.stderr)
         return EXIT_INVALID_ARTIFACTS
 
     if args.format == "json":
         print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
     else:
         print(render_text(payload))
-        # Text surface only: `compare_output` is `additionalProperties: false`
-        # and a new format version is outside the R0 schema inventory.
-        print(render_qualification_comparison(left, right))
+        if not payload["invalid_artifacts"] and payload["comparable"]:
+            print(render_qualification_comparison(left, right, repository=selector))
 
     if payload["invalid_artifacts"]:
         return EXIT_INVALID_ARTIFACTS
@@ -138,7 +143,7 @@ def qualification_gate(left, right) -> tuple[bool, list[str]]:
     return (not reasons), reasons
 
 
-def render_qualification_comparison(left, right) -> str:
+def render_qualification_comparison(left, right, *, repository: str | None = None) -> str:
     """Qualification differences, reported as their own dimension.
 
     Never merged into the measurement differences. A representativeness verdict
@@ -165,13 +170,20 @@ def render_qualification_comparison(left, right) -> str:
         )
         lines.extend(f"    - {reason}" for reason in reasons)
 
+    selected = None if repository is None else {
+        subject_key_of(row)
+        for view in (left, right) for row in view.repositories
+        if repository in (subject_key_of(row), row.get("repository_url"))
+    }
+
     def _records(view):
         artifact = view.benchmark_qualification
         if artifact is None:
             return {}
         return {
-            subject_of(record.get("binding") or {}): record
+            subject_of(record["binding"]): record
             for record in artifact.get("records") or ()
+            if selected is None or subject_of(record["binding"]) in selected
         }
 
     a, b = _records(left), _records(right)
@@ -196,14 +208,32 @@ def render_qualification_comparison(left, right) -> str:
     return "\n".join(lines)
 
 
-def _readable(view) -> bool:
-    return view.compatibility.readable and not view.structural_errors
+def _index(view, label: str, invalid: list[str]) -> dict[str, Mapping[str, Any]]:
+    """Resolve legacy URLs through the same subject identity used by diff."""
+    from validation.scripts.compare_semantic_runs import comparison_issue
+
+    indexed: dict[str, Mapping[str, Any]] = {}
+    if not view.repositories:
+        invalid.append(f"{label}: comparison requires repository results")
+    for index, row in enumerate(view.repositories):
+        prefix = f"{label}: analysis.json[{index}]"
+        if issue := comparison_issue(row):
+            invalid.append(f"{prefix}: {issue}")
+            continue
+        subject = subject_key_of(row)
+        if subject in indexed:
+            invalid.append(f"{prefix} duplicates subject {subject!r}")
+            continue
+        indexed[subject] = row
+    return indexed
 
 
 def build_comparison(left, right, *, repository: str | None = None) -> dict[str, Any]:
     """Compare two runs and explain the differences found."""
     invalid: list[str] = []
     for label, view in (("run_a", left), ("run_b", right)):
+        if not view.finalized or not view.succeeded:
+            invalid.append(f"{label}: comparison requires a completed run with successful integrity")
         if not view.compatibility.readable:
             invalid.append(f"{label}: {view.compatibility.reason}")
         for problem in view.structural_errors:
@@ -224,7 +254,9 @@ def build_comparison(left, right, *, repository: str | None = None) -> dict[str,
     ):
         left_value = left.manifest.get(key)
         right_value = right.manifest.get(key)
-        if left_value != right_value:
+        if not all(isinstance(value, str) and value.strip() for value in (left_value, right_value)):
+            incomparable_reasons.append(f"{label} is missing or invalid on at least one side.")
+        elif left_value != right_value:
             incomparable_reasons.append(
                 f"{label} differs: run_a records {left_value!r}, run_b records "
                 f"{right_value!r}. Metric values defined by different "
@@ -232,28 +264,51 @@ def build_comparison(left, right, *, repository: str | None = None) -> dict[str,
             )
 
     contracts_equal = not incomparable_reasons
-    incomparable_reason = " ".join(incomparable_reasons) or None
-
-    comparable = bool(not invalid and contracts_equal)
-
     blockers: list[str] = []
-    if not left.has_contribution_ledger or not right.has_contribution_ledger:
-        blockers.append(
-            "exact metric reconciliation requires a complete contribution ledger "
-            "on both sides"
-        )
-    if not left.has_inventory or not right.has_inventory:
-        blockers.append("inventory dimension requires inventories on both sides")
-    if left.normalized_input is None or right.normalized_input is None:
-        blockers.append(
-            "input-population comparison requires normalized_input.csv on both sides"
-        )
-
     differences: list[dict[str, Any]] = []
+    if not invalid and contracts_equal:
+        left_rows = _index(left, "run_a", invalid)
+        right_rows = _index(right, "run_b", invalid)
+        subjects = left_rows.keys() | right_rows.keys()
+        if repository is not None:
+            subjects = {
+                key for key in subjects
+                if repository == key or any(
+                    side.get(key, {}).get("repository_url") == repository
+                    for side in (left_rows, right_rows)
+                )
+            }
+            if not subjects:
+                incomparable_reasons.append(f"No subject matches --repo {repository!r} in either run.")
+            elif len(subjects) > 1:
+                incomparable_reasons.append(
+                    f"Ambiguous --repo {repository!r}. Select a unique subject key."
+                )
+
+    if not invalid and not incomparable_reasons:
+        # Force both sides before capturing any errors recorded by lazy reads.
+        # A corrupt inventory cannot authorize an exact reconciliation.
+        if not all((left.has_contribution_ledger, right.has_contribution_ledger)):
+            blockers.append(
+                "exact metric reconciliation requires a complete contribution ledger "
+                "on both sides"
+            )
+        if not all((left.has_inventory, right.has_inventory)):
+            blockers.append("inventory dimension requires inventories on both sides")
+        if left.normalized_input is None or right.normalized_input is None:
+            blockers.append(
+                "input-population comparison requires normalized_input.csv on both sides"
+            )
+        for label, view in (("run_a", left), ("run_b", right)):
+            invalid.extend(f"{label}: {problem}" for problem in view.structural_errors)
+
+    comparable = not invalid and not incomparable_reasons
     if comparable:
         differences = _repository_differences(
-            left, right, repository=repository, exact_available=not blockers
+            left, right, left_rows, right_rows, sorted(subjects), exact_available=not blockers
         )
+    else:
+        blockers.append("exact reconciliation requires two valid, comparable runs")
 
     return {
         "compare_format_version": COMPARE_FORMAT_VERSION,
@@ -262,7 +317,7 @@ def build_comparison(left, right, *, repository: str | None = None) -> dict[str,
         "run_a_id": left.run_id,
         "run_b_id": right.run_id,
         "comparable": comparable,
-        "incomparable_reason": incomparable_reason,
+        "incomparable_reason": " ".join(incomparable_reasons) or None,
         "invalid_artifacts": invalid,
         "metric_contract_versions_equal": contracts_equal,
         "exact_reconciliation_available": not blockers,
@@ -273,27 +328,23 @@ def build_comparison(left, right, *, repository: str | None = None) -> dict[str,
 
 
 def _repository_differences(
-    left, right, *, repository: str | None, exact_available: bool
+    left, right, left_rows, right_rows, subjects: list[str], *, exact_available: bool
 ) -> list[dict[str, Any]]:
-    """Key-aligned repository comparison. Canonical URL is the key."""
-    left_by_url = dict(left.repositories_by_url)
-    right_by_url = dict(right.repositories_by_url)
-
-    keys = sorted(set(left_by_url) | set(right_by_url))
-    if repository:
-        keys = [key for key in keys if key == repository]
-
+    """Join by logical subject, preserving the URL label on legacy comparisons."""
     found: list[dict[str, Any]] = []
-    for url in keys:
-        a = left_by_url.get(url)
-        b = right_by_url.get(url)
+    for subject in subjects:
+        a = left_rows.get(subject)
+        b = right_rows.get(subject)
+        key = subject
+        if not any(row and row.get("subject_key") for row in (a, b)):
+            key = (a or b)["repository_url"]
 
         # A repository present on only one side is a named state, not a generic
         # difference: there is nothing to compare it against.
         if a is None or b is None:
             found.append({
                 "dimension": "repository_presence",
-                "key": url,
+                "key": key,
                 "evidence_level": NOT_EVALUABLE,
                 "value_a": None if a is None else "present",
                 "value_b": None if b is None else "present",
@@ -312,7 +363,7 @@ def _repository_differences(
             if value_a != value_b:
                 found.append({
                     "dimension": dimension,
-                    "key": url,
+                    "key": key,
                     "evidence_level": OBSERVED_DIFFERENCE,
                     "value_a": value_a,
                     "value_b": value_b,
@@ -328,7 +379,7 @@ def _repository_differences(
                 continue
             found.append(
                 _metric_difference(
-                    url, dimension, value_a, value_b,
+                    key, subject, dimension, value_a, value_b,
                     left=left, right=right, exact_available=exact_available,
                 )
             )
@@ -338,7 +389,7 @@ def _repository_differences(
             if a.get(dimension) != b.get(dimension):
                 found.append({
                     "dimension": dimension,
-                    "key": url,
+                    "key": key,
                     "evidence_level": OBSERVED_DIFFERENCE,
                     "value_a": a.get(dimension),
                     "value_b": b.get(dimension),
@@ -351,7 +402,7 @@ def _repository_differences(
 
 
 def _metric_difference(
-    url: str, dimension: str, value_a: Any, value_b: Any, *,
+    key: str, subject: str, dimension: str, value_a: Any, value_b: Any, *,
     left, right, exact_available: bool,
 ) -> dict[str, Any]:
     """Classify one numeric metric difference."""
@@ -359,7 +410,7 @@ def _metric_difference(
     if value_a is None or value_b is None:
         return {
             "dimension": dimension,
-            "key": url,
+            "key": key,
             "evidence_level": NOT_EVALUABLE,
             "value_a": value_a,
             "value_b": value_b,
@@ -375,7 +426,7 @@ def _metric_difference(
     if not exact_available:
         return {
             "dimension": dimension,
-            "key": url,
+            "key": key,
             "evidence_level": OBSERVED_DIFFERENCE,
             "value_a": value_a,
             "value_b": value_b,
@@ -384,11 +435,11 @@ def _metric_difference(
             "not_evaluable_reason": None,
         }
 
-    residual = _reconcile_from_ledgers(url, dimension, delta, left, right)
+    residual = _reconcile_from_ledgers(subject, dimension, delta, left, right)
     if residual is None:
         return {
             "dimension": dimension,
-            "key": url,
+            "key": key,
             "evidence_level": NOT_EVALUABLE,
             "value_a": value_a,
             "value_b": value_b,
@@ -399,7 +450,7 @@ def _metric_difference(
     if residual == 0:
         return {
             "dimension": dimension,
-            "key": url,
+            "key": key,
             "evidence_level": EXACT_RECONCILIATION,
             "value_a": value_a,
             "value_b": value_b,
@@ -409,7 +460,7 @@ def _metric_difference(
         }
     return {
         "dimension": dimension,
-        "key": url,
+        "key": key,
         "evidence_level": UNEXPLAINED_RESIDUAL,
         "value_a": value_a,
         "value_b": value_b,
@@ -446,12 +497,13 @@ def _ledger_totals(view) -> dict[tuple[str, str], int | None]:
 
     totals: dict[tuple[str, str], int] = {}
     unusable: set[tuple[str, str]] = set()
+    fields = tuple(_LEDGER_FIELD.values())
     for row in view.stream_contributions():
         if row.get("contribution_state") != "contributed":
             continue
-        url = str(row.get("repository_url") or "")
-        for field in set(_LEDGER_FIELD.values()):
-            key = (url, field)
+        subject = subject_key_of(row)
+        for field in fields:
+            key = (subject, field)
             value = row.get(field)
             if value is None:
                 unusable.add(key)
@@ -471,7 +523,7 @@ def _ledger_totals(view) -> dict[tuple[str, str], int | None]:
     return resolved
 
 
-def _reconcile_from_ledgers(url, dimension, delta, left, right) -> int | None:
+def _reconcile_from_ledgers(subject, dimension, delta, left, right) -> int | None:
     """Account for an observed delta from per-file contributions on both sides.
 
     Returns the residual, or ``None`` when the ledgers cannot answer.
@@ -480,8 +532,8 @@ def _reconcile_from_ledgers(url, dimension, delta, left, right) -> int | None:
     if field is None:
         return None
 
-    left_total = _ledger_totals(left).get((url, field))
-    right_total = _ledger_totals(right).get((url, field))
+    left_total = _ledger_totals(left).get((subject, field))
+    right_total = _ledger_totals(right).get((subject, field))
     if left_total is None or right_total is None:
         return None
     return delta - (right_total - left_total)

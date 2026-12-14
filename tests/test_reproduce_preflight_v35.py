@@ -1,13 +1,17 @@
 """Phase 10 tests: reproduction preflight safety (plan section 16)."""
 
+import io
 import json
 import shutil
 import socket
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from modules.cli import reproduce_command
 from modules.cli.reproduce_command import (
     STATE_COMPATIBLE,
     STATE_INVALID,
@@ -36,7 +40,7 @@ def find_run(version="1.4.0"):
 
 class RequiresRun(unittest.TestCase):
     def setUp(self):
-        self.source = find_run()
+        self.source = find_run("1.5.0")
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -132,12 +136,53 @@ class NoMeasurementTests(RequiresRun):
 
 
 class AssuranceStateTests(RequiresRun):
+    def test_a_worktree_head_does_not_make_snapshot_bytes_replayable(self):
+        path = self.run / "analysis.json"
+        rows = json.loads(path.read_bytes())
+        self.assertEqual(preflight(open_run(self.run))["assurance_state"], STATE_COMPATIBLE)
+        rows[0]["source_mode"] = "local_worktree_snapshot"
+        path.write_text(json.dumps(rows), encoding="utf-8")
+        report = preflight(open_run(self.run))
+        self.assertEqual(report["assurance_state"], STATE_NOT_REPRODUCIBLE)
+        self.assertIn("replayable_sources", [item["check"] for item in report["blockers"]])
+
+    def test_execution_outcome_controls_exit_code_and_preserves_machine_output(self):
+        from validation.artifact_io.schema_store import validate_document
+
+        args = SimpleNamespace(
+            run_directory=self.run, execute=True, scope="resolved-subset", workers=1,
+            mode="offline", format="json", output_root=self.root / "isolated",
+        )
+        new_run = args.output_root / "runs" / "new"
+        new_run.mkdir(parents=True)
+        for status in ("exception", "failed", "completed_with_errors", "completed"):
+            def runner(status=status, **kwargs):
+                print("progress")
+                if status == "exception":
+                    raise RuntimeError("execution stopped")
+                return {"status": status, "run_directory": str(new_run),
+                        "failure_count": int(status == "completed_with_errors")}
+
+            with self.subTest(status=status), redirect_stdout(io.StringIO()) as out, \
+                    redirect_stderr(io.StringIO()) as err, \
+                    patch("modules.benchmark_runner.run_benchmark", side_effect=runner) as run:
+                code = reproduce_command.handle(args)
+                self.assertIn("progress", err.getvalue())
+                payload = json.loads(out.getvalue())
+                self.assertEqual(validate_document("reproduction_output", payload, "output"), [])
+                self.assertTrue(payload["execution_attempted"])
+                self.assertEqual(payload["executed"], status == "completed")
+                self.assertEqual(code, 0 if status == "completed" else 1)
+                self.assertEqual(payload["selected_repository_count"], 1)
+                self.assertEqual(run.call_args.kwargs["repository_specs"][0].commit_sha,
+                                 open_run(self.run).repositories[0]["acquisition"]["analyzed_commit_sha"])
+
     def test_run_without_normalized_input_is_resolved_subset_only(self):
-        payload = preflight(open_run(self.run))
+        payload = preflight(open_run(find_run("1.4.0")))
         self.assertEqual(payload["assurance_state"], STATE_SUBSET)
 
     def test_exact_state_is_unreachable_without_a_profiler_commit(self):
-        payload = preflight(open_run(self.run))
+        payload = preflight(open_run(find_run("1.4.0")))
         self.assertNotEqual(payload["assurance_state"], "exact_environment_ready")
         profiler = next(
             item for item in payload["checks"] if item["check"] == "profiler_revision"
@@ -166,15 +211,26 @@ class AssuranceStateTests(RequiresRun):
             any(item["check"] == "lifecycle" for item in report["blockers"])
         )
 
-    def test_metric_contract_mismatch_is_a_blocker(self):
+    def test_unknown_or_incompatible_measurement_settings_are_blockers(self):
         path = self.run / "run_manifest.json"
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        payload["metric_contract_version"] = "9.9.9"
-        path.write_text(json.dumps(payload), encoding="utf-8")
-        report = preflight(open_run(self.run))
-        self.assertTrue(
-            any(item["check"] == "metric_contract_version" for item in report["blockers"])
-        )
+        original = path.read_bytes()
+        for field, value, reason in (
+            ("metric_contract_version", "9.9.9", "metric_contract_version"),
+            ("metric_contract_version", None, "metric_contract_version"),
+            ("exclusion_policy_sha256", "0" * 64, "exclusion_policy_sha256"),
+            ("max_source_file_size_bytes", True, "measurement_settings"),
+            ("max_source_file_size_bytes", 2 ** 60, "measurement_settings"),
+            ("full_inventory", "false", "measurement_settings"),
+            ("execution_mode", "typo", "measurement_settings"),
+        ):
+            with self.subTest(field=field, value=value):
+                payload = json.loads(original)
+                target = payload if field in payload else payload["effective_configuration"]
+                target[field] = value
+                path.write_text(json.dumps(payload), encoding="utf-8")
+                report = preflight(open_run(self.run))
+                self.assertEqual(report["assurance_state"], STATE_NOT_REPRODUCIBLE)
+                self.assertIn(reason, [item["check"] for item in report["blockers"]])
 
     def test_missing_cache_is_reported_not_guessed(self):
         report = preflight(open_run(self.run))

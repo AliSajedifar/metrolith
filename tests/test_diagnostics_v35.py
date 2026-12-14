@@ -173,9 +173,10 @@ class ExplanationCompletenessTests(unittest.TestCase):
 
 
 class PreservedRunProjectionTests(unittest.TestCase):
-    def setUp(self):
-        self.run = find_run()
-        self.projection = project_run(open_run(self.run))
+    @classmethod
+    def setUpClass(cls):
+        cls.run_path = find_run()
+        cls.projection = project_run(open_run(cls.run_path))
 
     def test_every_non_complete_result_carries_evidence_or_says_it_lacks_it(self):
         for diagnostic in self.projection.repositories:
@@ -202,7 +203,7 @@ class PreservedRunProjectionTests(unittest.TestCase):
 
     def test_projection_is_json_serializable_and_deterministic(self):
         first = json.dumps(self.projection.as_dict(), sort_keys=True)
-        second = json.dumps(project_run(open_run(self.run)).as_dict(), sort_keys=True)
+        second = json.dumps(project_run(open_run(self.run_path)).as_dict(), sort_keys=True)
         self.assertEqual(first, second)
 
     def test_run_scope_evidence_never_carries_a_file_path(self):

@@ -7,7 +7,9 @@ import math
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pipeline
 from archlens_json import (
@@ -17,6 +19,7 @@ from archlens_json import (
     dumps_strict,
     load_file,
     loads_bytes,
+    read_bounded_bytes,
 )
 from modules.policy import metrics
 from modules.policy import findings
@@ -32,6 +35,33 @@ from modules.policy.sarif import SarifProjectionError, serialize_sarif
 
 
 class StrictJsonBoundaryTests(unittest.TestCase):
+    def test_small_reads_use_observed_size_and_still_detect_growth_before_open(self):
+        requests = []
+
+        class ObservedStream(io.BytesIO):
+            def read(self, size=-1):
+                requests.append(size)
+                return super().read(size)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            path.write_bytes(b"{}")
+            with patch.object(Path, "open", return_value=ObservedStream(b"{}")):
+                self.assertEqual(read_bounded_bytes(path, limits=POLICY_JSON_LIMITS), b"{}")
+                self.assertEqual(requests, [3])
+
+            limits = replace(POLICY_JSON_LIMITS, max_bytes=1024 * 1024 + 8)
+            for length in (0, 1, 3, 10, limits.max_bytes):
+                data = b" " * length
+                with self.subTest(length=length), patch.object(Path, "open", return_value=ObservedStream(data)):
+                    self.assertEqual(read_bounded_bytes(path, limits=limits), data)
+            requests.clear()
+            oversized = ObservedStream(b" " * (limits.max_bytes + 500))
+            with patch.object(Path, "open", return_value=oversized), self.assertRaises(StrictJsonError) as caught:
+                read_bounded_bytes(path, limits=limits)
+            self.assertEqual(caught.exception.code, "artifact_too_large")
+            self.assertEqual(sum(requests), limits.max_bytes + 1)
+
     def test_duplicate_keys_nonfinite_numbers_and_bad_utf8_are_rejected(self):
         cases = (
             (b'{"a":1,"a":2}', "json_duplicate_key"),

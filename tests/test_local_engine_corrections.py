@@ -175,8 +175,9 @@ class DestinationTests(unittest.TestCase):
     def test_destination_changes_after_admission_and_during_publication(self):
         for phase in ('evaluation','publication'):
             dest=self.root/phase;dest.write_text('old');guard=self.guard(dest,overwrite=True)
-            def swap(*args):
-                dest.unlink();os.link(self.input,dest)
+            def swap(*args, dest=dest):
+                dest.unlink()
+                os.link(self.input, dest)
             if phase=='evaluation':
                 swap()
                 with self.assertRaises(ExportOutputError):guard.write('bad')

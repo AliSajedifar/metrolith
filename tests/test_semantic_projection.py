@@ -25,7 +25,7 @@ from unittest.mock import patch
 
 from modules.acquisition import AcquiredRepository, AcquisitionRecord
 from modules.benchmark_runner import run_benchmark
-from modules.config import AnalysisConfig
+from modules.config import PROGRAM_VERSION, AnalysisConfig
 from validation.scripts.semantic_projection import (
     ABSENT_EQUALS_NULL,
     NONSEMANTIC_RUNTIME_FIELDS,
@@ -94,7 +94,7 @@ class RunFixture(unittest.TestCase):
         )
         with (
             patch("modules.benchmark_runner.acquire_repository", self._acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             summary = run_benchmark(
                 [self.input], config, "offline", command_line_arguments=["test"]
@@ -420,55 +420,60 @@ class LegacyPayloadDriftTests(RunFixture):
 
 
 class ProductionCompareStatusTests(RunFixture):
-    """`archlens compare` must see a repository change terminal status.
+    """Exercise the same N-run comparator as the CLI, independent of the oracle."""
 
-    This exercises the production comparison path exactly as ``pipeline.py``
-    assembles it — ``validate_outputs.semantic_payload`` fed to
-    ``compare_semantic_runs.differences`` — and deliberately does **not** import
-    the canonical projection. Production must not depend on
-    ``semantic_projection`` to be correct; the layering boundary is the point.
-    """
+    def test_comparison_retains_status_identity_and_per_function_evidence(self):
+        import shutil
 
-    @staticmethod
-    def _compare(left: Path, right: Path):
-        from validation.scripts.compare_semantic_runs import differences
-        from validation.scripts.validate_outputs import semantic_payload
+        from validation.scripts.compare_semantic_runs import compare_runs
 
-        return differences(semantic_payload(left), semantic_payload(right))
+        complete = self.build_run()
+        candidate = self.root / "candidate"
+        shutil.copytree(complete, candidate)
+        path = candidate / "analysis.json"
+        original = json.loads(path.read_bytes())
+        self.assertTrue(compare_runs(complete, [candidate])["all_semantically_equal"])
 
-    def _run_with_status(self, output: str, status: str) -> Path:
-        run = self.build_run(output)
+        for field, update in (
+            ("analysis_status", lambda row: row.update(analysis_status="partial")),
+            ("subject_key", lambda row: row.update(subject_key="different-subject")),
+            ("analysis_scope_hash", lambda row: row.update(analysis_scope_hash="1" * 64)),
+            ("cognitive_complexity", lambda row: row["metrics"]["callable_records"][0].update(cognitive_complexity=3)),
+            ("lines_of_code", lambda row: row["metrics"]["file_contributions"][0].update(lines_of_code=99)),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(original)
+                update(changed[0])
+                path.write_text(json.dumps(changed), encoding="utf-8")
+                report = compare_runs(complete, [complete, candidate])
+                same, different = report["comparisons"]
+                self.assertFalse(report["all_semantically_equal"])
+                self.assertTrue(same["semantically_equal"])
+                self.assertEqual(different["difference_count"], 1)
+                self.assertTrue(different["differences"][0]["path"].endswith("." + field))
+                if field == "analysis_status":
+                    reverse = compare_runs(candidate, [complete])["comparisons"][0]["differences"]
+                    self.assertEqual((reverse[0]["left"], reverse[0]["right"]), ("partial", "complete"))
+
+    def test_comparison_refuses_invalid_or_unfinished_evidence(self):
+        from validation.scripts.compare_semantic_runs import comparison_payload
+
+        run = self.build_run()
         path = run / "analysis.json"
-        analysis = json.loads(path.read_text(encoding="utf-8"))
-        analysis[0]["analysis_status"] = status
-        path.write_text(json.dumps(analysis, indent=2), encoding="utf-8")
-        return run
-
-    def test_complete_to_partial_is_detected(self):
-        complete = self._run_with_status("out_complete", "complete")
-        partial = self._run_with_status("out_partial", "partial")
-        found = self._compare(complete, partial)
-        self.assertTrue(found, "compare reported no difference for complete -> partial")
-        self.assertTrue(
-            any("analysis_status" in item["path"] for item in found),
-            f"the difference was not attributed to analysis_status: {found}",
-        )
-
-    def test_partial_to_complete_is_detected(self):
-        partial = self._run_with_status("out_partial2", "partial")
-        complete = self._run_with_status("out_complete2", "complete")
-        found = self._compare(partial, complete)
-        self.assertTrue(found, "compare reported no difference for partial -> complete")
-        self.assertTrue(
-            any("analysis_status" in item["path"] for item in found),
-            f"the difference was not attributed to analysis_status: {found}",
-        )
-
-    def test_identical_status_still_compares_equal(self):
-        # Guards the two tests above against passing because everything differs.
-        left = self._run_with_status("out_same_a", "complete")
-        right = self._run_with_status("out_same_b", "complete")
-        self.assertEqual(self._compare(left, right), [])
+        original = path.read_bytes()
+        rows = json.loads(original)
+        for data, reason in (([None], "object"), (rows * 2, "duplicate subject"), ([], "with results")):
+            with self.subTest(reason=reason):
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, reason):
+                    comparison_payload(run)
+        path.write_bytes(original)
+        status = run / "run_status.json"
+        for state in ("running", "failed"):
+            with self.subTest(status=state):
+                status.write_text(json.dumps({"status": state}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "completed"):
+                    comparison_payload(run)
 
     def test_production_compare_does_not_import_the_canonical_projection(self):
         """The minimal fix must not have been a layering shortcut."""
@@ -660,7 +665,7 @@ class CrossRootRegenerationTests(unittest.TestCase):
         )
         with (
             patch("modules.benchmark_runner.acquire_repository", acquire),
-            patch("modules.benchmark_runner._distribution_version", return_value="4.0.1"),
+            patch("modules.benchmark_runner._distribution_version", return_value=PROGRAM_VERSION),
         ):
             summary = run_benchmark(
                 [source_csv], config, "offline", command_line_arguments=["test"]

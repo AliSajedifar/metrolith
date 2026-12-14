@@ -30,6 +30,11 @@ from unittest.mock import patch
 from modules.cli import reproduce_command
 
 
+def _source():
+    return {"repository_url": "https://github.com/a/b",
+            "acquisition": {"analyzed_commit_sha": "a" * 40}}
+
+
 class OutputRootIsolationTests(unittest.TestCase):
     """C-3. Containment must be refused in both directions."""
 
@@ -44,7 +49,8 @@ class OutputRootIsolationTests(unittest.TestCase):
         self.view = SimpleNamespace(
             run_directory=self.run_dir,
             normalized_input=({"canonical_url": "https://github.com/a/b"},),
-            repositories_by_url={"https://github.com/a/b": {}},
+            repositories=(_source(),),
+            repositories_by_url={"https://github.com/a/b": _source()},
         )
         self.report = {"assurance_state": reproduce_command.STATE_COMPATIBLE}
 
@@ -165,6 +171,7 @@ class ExecutionReportHonestyTests(unittest.TestCase):
 
         self.assertNotIn("wrote nothing", text)
         self.assertIn("execution FAILED", text)
+        self.assertNotIn("RE-EXECUTED", text)
         self.assertIn("acquisition exploded", text)
 
     def test_network_used_is_observed_not_assumed(self):
@@ -196,14 +203,14 @@ class ExecutionReportHonestyTests(unittest.TestCase):
             scope="resolved-subset", repository=None, confirm_large_run=False, workers=1,
         )
         view = SimpleNamespace(
-            repositories_by_url={"https://github.com/a/b": {}},
+            manifest={"execution_mode": "metrics", "effective_configuration": {
+                "full_inventory": False, "max_source_file_size_bytes": 2048,
+            }},
+            repositories=(_source(),),
+            repositories_by_url={"https://github.com/a/b": _source()},
             normalized_input=None,
         )
         with (
-            patch.object(
-                reproduce_command, "selected_repositories",
-                return_value=["https://github.com/a/b"],
-            ),
             patch(
                 "modules.benchmark_runner.run_benchmark",
                 return_value={"run_directory": str(created), "status": "completed"},

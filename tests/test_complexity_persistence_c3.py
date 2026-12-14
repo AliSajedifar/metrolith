@@ -32,7 +32,6 @@ CORPUS = REPOSITORY_ROOT / "validation/differential/corpus/complexity"
 
 def analyze_corpus(output_root: Path) -> Path:
     """Run a real local analysis and return its run directory."""
-    from modules.cli import __name__ as _  # noqa: F401  (ensure package import)
     import subprocess
     import sys
 
@@ -138,13 +137,9 @@ class EndToEndPersistenceTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls._temporary = tempfile.TemporaryDirectory()
-        cls.output_root = Path(cls._temporary.name)
-        cls.run_dir = analyze_corpus(cls.output_root)
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._temporary.cleanup()
+        output_root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.run_dir = analyze_corpus(output_root)
+        cls.view = open_run(cls.run_dir)
 
     def test_the_run_declares_the_native_artifact_schema(self):
         """Pinned to the constant, not to a literal.
@@ -156,56 +151,51 @@ class EndToEndPersistenceTests(unittest.TestCase):
         """
         from modules.config import ARTIFACT_SCHEMA_VERSION
 
-        view = open_run(self.run_dir)
+        view = self.view
         self.assertEqual(
             str(view.declared_artifact_schema), ARTIFACT_SCHEMA_VERSION
         )
 
-    def test_the_callable_artifact_exists_and_streams(self):
-        view = open_run(self.run_dir)
+    def test_callable_ledger_matches_the_declared_aggregate_and_methods(self):
+        view = self.view
         self.assertTrue(view.has_callable_artifact)
         rows = list(view.stream_callables())
         self.assertGreater(len(rows), 0)
         self.assertEqual(sorted(rows[0]), sorted(CALLABLE_COLUMNS))
 
-    def test_row_count_reconciles_with_the_declared_aggregate(self):
-        view = open_run(self.run_dir)
-        streamed = len(list(view.stream_callables()))
         declared = sum(
             (repository.get("metrics", {}).get("complexity") or {})
             .get("aggregate", {}).get("callable_count") or 0
             for repository in view.repositories
         )
-        self.assertEqual(streamed, declared)
-
-    def test_callable_rows_reconcile_with_methods_functions(self):
-        """The C1 keystone, now across the persisted artifact."""
-        view = open_run(self.run_dir)
-        streamed = len(list(view.stream_callables()))
+        self.assertEqual(len(rows), declared)
         methods = sum(
             (repository.get("metrics", {}).get("aggregate") or {})
             .get("methods_functions") or 0
             for repository in view.repositories
         )
-        self.assertEqual(streamed, methods)
+        self.assertEqual(len(rows), methods)
 
     def test_run_status_declares_the_measurement_state(self):
         status = json.loads((self.run_dir / "run_status.json").read_text(encoding="utf-8"))
         self.assertEqual(status["complexity_measurement_state"], "measured")
+        self.assertEqual(status["cognitive_measurement_state"], "measured")
         self.assertEqual(status["status"], "completed")
         self.assertEqual(status["mandatory_output_failures"], [])
 
     def test_the_container_declares_the_row_contract(self):
+        from validation.artifact_io.schema_store import schema_version
+
         container = json.loads(
             (self.run_dir / "callables" / "container.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(container["row_contract_version"], "1.9.0")
+        self.assertEqual(container["row_contract_version"], schema_version("callable_row"))
         self.assertEqual(
             container["row_count"], sum(p["row_count"] for p in container["partitions"])
         )
 
     def test_file_level_status_distinguishes_measured_empty_from_failed(self):
-        view = open_run(self.run_dir)
+        view = self.view
         rows = list(view.stream_contributions())
         self.assertTrue(rows)
         for row in rows:
@@ -217,27 +207,9 @@ class EndToEndPersistenceTests(unittest.TestCase):
                 if row["structural_complexity_status"] == "failed":
                     self.assertIsNone(row["callable_count"])
 
-
-class FinalizationCompletenessMutationTests(unittest.TestCase):
-    """The gate must refuse a run that claims complexity it did not publish.
-
-    Each case mutates the PERSISTED bytes of an already-finalized run and
-    re-evaluates the check, which is the only way to prove it reads bytes rather
-    than the producer's memory.
-    """
-
-    @classmethod
-    def setUpClass(cls):
-        cls._temporary = tempfile.TemporaryDirectory()
-        cls.source_run = analyze_corpus(Path(cls._temporary.name))
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._temporary.cleanup()
-
     def _copy(self) -> Path:
         target = Path(self.enterContext(tempfile.TemporaryDirectory())) / "run"
-        shutil.copytree(self.source_run, target)
+        shutil.copytree(self.run_dir, target)
         return target
 
     def _problems(self, run_dir: Path) -> list[str]:
@@ -249,11 +221,9 @@ class FinalizationCompletenessMutationTests(unittest.TestCase):
             run_dir / "run_status.json"
         )
 
-    def test_an_untouched_run_passes(self):
-        self.assertEqual(self._problems(self._copy()), [])
-
-    def test_withholding_the_callable_artifact_is_refused(self):
+    def test_the_check_reads_bytes_not_producer_memory(self):
         run_dir = self._copy()
+        self.assertEqual(self._problems(run_dir), [])
         (run_dir / "callables.csv").unlink()
         shutil.rmtree(run_dir / "callables")
         problems = self._problems(run_dir)
@@ -298,31 +268,6 @@ class FinalizationCompletenessMutationTests(unittest.TestCase):
         analysis.write_text(json.dumps(document), encoding="utf-8", newline="\n")
         problems = self._problems(run_dir)
         self.assertIn("unavailable_reason", " ".join(problems))
-
-    def test_the_check_reads_bytes_not_producer_memory(self):
-        """Mutating only the on-disk artifact must change the verdict.
-
-        A check that consulted the results it was handed would still pass here,
-        because those objects are untouched.
-        """
-        clean = self._copy()
-        self.assertEqual(self._problems(clean), [])
-        (clean / "callables.csv").unlink()
-        shutil.rmtree(clean / "callables")
-        self.assertTrue(self._problems(clean))
-
-
-class SemanticProjectionTests(unittest.TestCase):
-    """Projection 2.2.0: complexity is measurement semantics."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls._temporary = tempfile.TemporaryDirectory()
-        cls.run_dir = analyze_corpus(Path(cls._temporary.name))
-
-    @classmethod
-    def tearDownClass(cls):
-        cls._temporary.cleanup()
 
     def _digest_after(self, mutate) -> str:
         """Copy the run, mutate analysis.json bytes, and re-hash."""

@@ -6,6 +6,17 @@
   [Usage](USAGE.md#first-successful-analysis) → [packaged examples](../examples/README.md).
 - **Investigating results:** [recorded walkthrough](RECORDED_WALKTHROUGH.md) →
   [reproducibility](REPRODUCIBILITY.md) → [full command reference](USAGE.md#commands).
+- **Checking a rerun** — [Subject alignment](REPRODUCIBILITY.md#comparing-runs),
+  [pinned inputs](REPRODUCIBILITY.md#re-executing-a-pinned-selection) and
+  [performance comparisons](REPRODUCIBILITY.md#measuring-performance).
+- **Following a function through Git history** — [Function evolution](FUNCTION_EVOLUTION.md)
+  covers direct comparisons, first-parent trajectories and uncertainty about identity.
+- **Choosing a review metric** — [Metric sensitivity](METRIC_SENSITIVITY.md)
+  compares rankings, directions and threshold decisions on a fixed population.
+- **Evaluating review lists over time** — [Budget-aware temporal backtesting](TEMPORAL_BACKTESTING.md)
+  compares later body edits under function count, code volume and mixed budgets.
+- **Tracing a refactoring** — [Complexity redistribution](COMPLEXITY_REDISTRIBUTION.md)
+  accounts for callers, shared helpers, predicates, review costs and subsequent edits.
 - **Contributor:** [Development](DEVELOPMENT.md) → [Architecture](ARCHITECTURE.md)
   → the relevant contract and focused tests.
 - **Maintainer:** [publication record](PYPI_PUBLISHING.md) →
@@ -27,8 +38,8 @@
 
 The [component table](USAGE.md#command-and-component-reference) lists product,
 metric, complexity, exclusion, inventory, artifact and Check versions.
-They are independently versioned: installing product 4.0.0 does not make every
-format version 4.0.0. [Installed schemas](USAGE.md#commands) are discoverable with
+These components have independent versions. For example, Metrolith 4.1.0
+writes Artifact Schema 1.13.0. List the [installed schemas](USAGE.md#commands) with
 `metrolith schema list`.
 
 Frozen `archlens-*` format names, schema identifiers and historical fixtures are
@@ -36,6 +47,6 @@ compatibility contracts. They are not stale branding to replace. The recorded
 demo includes older producer evidence; its [provenance](RECORDED_WALKTHROUGH.md)
 differs from the production PyPI package.
 
-Current GitHub documentation includes corrections after 4.0.0 publication.
-The README, citation and metadata embedded in those published files remain
-historical bytes; see the [publication record](PYPI_PUBLISHING.md).
+This guide covers [Metrolith 4.1.0](../README.md#run-the-410-examples).
+For the original 4.0.0 and 4.0.1 file identities and release dates, see the
+[publication record](PYPI_PUBLISHING.md).

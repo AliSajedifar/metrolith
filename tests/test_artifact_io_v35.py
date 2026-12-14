@@ -595,46 +595,49 @@ class PreservedFixtureSchemaTests(unittest.TestCase):
             f"native {native} contract, which postdates it",
         )
 
-    def test_preserved_run_validates(self):
+    def test_preserved_runs_validate_under_their_declared_contracts(self):
+        from unittest.mock import patch
+
+        from modules.cli.validate_command import schema_only_report
         from validation.artifact_io import schema_store
-        from validation.artifact_io.strict_json import load_document
+
+        validate = schema_store.validate_document
+        # Record only contract names. Keeping argument lists in a mock would
+        # retain every document in memory for the entire cohort.
+        checked = set()
+
+        def observe(name, document, artifact):
+            checked.add((artifact, name))
+            return validate(name, document, artifact)
 
         for declared in self.PRESERVED_GENERATIONS:
             run = self._find_run(declared)
+            expected = {
+                "run_manifest.json": "run_manifest",
+                "run_status.json": "run_status",
+                "environment.json": "environment",
+                "analysis.json": "analysis",
+            }
+            for family, logical in (("file_inventory", "file_inventory"), ("repositories", "repository_document")):
+                paths = list((run / family).glob("*.json"))
+                self.assertTrue(paths, f"{declared} lacks the preserved {family} documents")
+                expected.update({f"{family}/{path.name}": logical for path in paths})
 
-            for logical, filename, root in (
-                ("run_manifest", "run_manifest.json", dict),
-                ("run_status", "run_status.json", dict),
-                ("environment", "environment.json", dict),
-                ("analysis", "analysis.json", list),
-            ):
+            checked.clear()
+            with patch.object(schema_store, "validate_document", observe):
+                report = schema_only_report(run)
+            self.assertTrue(report["passed"], report["violations"])
+            self.assertEqual(report["result"], "schema_valid")
+            self.assertEqual(report["schema_contract_evaluated"], declared)
+            self.assertFalse(report["semantic_validity_assessed"])
+            self.assertIn("NOT assessed", report["semantic_validity_note"])
+            self.assertEqual(report["documents_checked"], sorted(expected))
+            self.assertEqual(report["document_count"], len(expected))
+            for filename, logical in expected.items():
                 with self.subTest(declared=declared, artifact=filename):
                     resolved = schema_store.schema_name_for(logical, declared)
                     self._assert_not_judged_against_the_native_contract(resolved, declared)
-                    document = load_document(run / filename, filename, expect=root)
-                    violations = schema_store.validate_document(resolved, document, filename)
-                    self.assertEqual([str(item) for item in violations], [])
-
-    def test_preserved_inventories_and_repository_documents_validate(self):
-        from validation.artifact_io import schema_store
-        from validation.artifact_io.strict_json import load_document
-
-        for declared in self.PRESERVED_GENERATIONS:
-            run = self._find_run(declared)
-
-            for family, logical in (
-                ("file_inventory", "file_inventory"),
-                ("repositories", "repository_document"),
-            ):
-                resolved = schema_store.schema_name_for(logical, declared)
-                self._assert_not_judged_against_the_native_contract(resolved, declared)
-                for path in sorted((run / family).glob("*.json")):
-                    with self.subTest(declared=declared, artifact=f"{family}/{path.name}"):
-                        document = load_document(path, path.name)
-                        violations = schema_store.validate_document(
-                            resolved, document, path.name
-                        )
-                        self.assertEqual([str(item) for item in violations], [])
+                    self.assertIn((filename, resolved), checked)
 
     def test_every_supported_historical_generation_has_a_schema_mapping(self):
         """Absence from the table is not "no mapping needed" — it is a defect.
@@ -714,39 +717,22 @@ class ConformanceCorpusTests(unittest.TestCase):
                 payload = root.joinpath(case["input_path"]).read_bytes()
                 self.assertEqual(hashlib.sha256(payload).hexdigest(), case["input_sha256"])
 
-    def test_no_case_fails(self):
+    def test_reviewed_corpus_executes_without_failures(self):
         from validation.conformance import CaseOutcome, run_cases
 
         # A capability- or platform-skipped case is not a failure, but it is
         # also not a pass, so the two are counted separately here.
+        results = run_cases()
         failures = [
             f"{result.case_id}: {result.outcome.value} {result.message} {result.differences}"
-            for result in run_cases()
+            for result in results
             if result.outcome in {
                 CaseOutcome.FAILED, CaseOutcome.ERROR, CaseOutcome.UNREVIEWED,
             }
         ]
         self.assertEqual(failures, [])
-
-    def test_most_cases_actually_execute(self):
-        """Guard against the corpus quietly skipping itself into vacuity."""
-        from validation.conformance import CaseOutcome, run_cases
-
-        results = run_cases()
         executed = [item for item in results if item.outcome is CaseOutcome.PASSED]
         self.assertGreater(len(executed), len(results) * 0.9)
-
-
-class SchemaOnlyValidationTests(unittest.TestCase):
-    def test_schema_only_report_states_semantic_validity_was_not_assessed(self):
-        from modules.cli.validate_command import schema_only_report
-
-        run = PreservedFixtureSchemaTests._find_run()
-        report = schema_only_report(run)
-        self.assertFalse(report["semantic_validity_assessed"])
-        self.assertIn("NOT assessed", report["semantic_validity_note"])
-        self.assertTrue(report["passed"], report["violations"])
-        self.assertGreater(report["document_count"], 0)
 
 
 if __name__ == "__main__":  # pragma: no cover

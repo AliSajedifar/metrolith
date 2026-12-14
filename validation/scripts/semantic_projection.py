@@ -161,6 +161,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from validation.artifact_io.compatibility import RunLifecycle
+from validation.artifact_io.names import artifact_slug
 from validation.artifact_io.reader import ImmutableRunView, open_run
 
 #: Derived-format version, independent of Artifact Schema. Bump when the field
@@ -606,6 +607,23 @@ def _admit(view: ImmutableRunView, run_dir: Path) -> None:
 # --------------------------------------------------------------- projection ---
 
 
+def _ordered_by_identity(items, key):
+    """Canonical JSON breaks ties. Unique identities need no second encoding."""
+    if len(items) < 2:
+        return items
+    items.sort(key=key)
+    start = 0
+    while start < len(items):
+        end = start + 1
+        identity = key(items[start])
+        while end < len(items) and key(items[end]) == identity:
+            end += 1
+        if end > start + 1:
+            items[start:end] = sorted(items[start:end], key=_serialize)
+        start = end
+    return items
+
+
 def _repository_projection(
     result: Mapping[str, Any], inventory: Mapping[str, Any] | None
 ) -> dict[str, Any]:
@@ -636,7 +654,7 @@ def _repository_projection(
             "inventory_schema_version": inventory.get("inventory_schema_version"),
             "exclusion_policy_version": inventory.get("exclusion_policy_version"),
             # File order is traversal order, not meaning.
-            "files": sorted(records, key=lambda item: (str(item["relative_path"]), _serialize(item))),
+            "files": _ordered_by_identity(records, key=lambda item: str(item["relative_path"])),
             "nested_repositories_excluded": _canonical(
                 (inventory.get("summary") or {}).get("nested_repositories_excluded")
                 or [],
@@ -649,11 +667,7 @@ def _repository_projection(
 def _inventory_for(
     view: ImmutableRunView, result: Mapping[str, Any]
 ) -> Mapping[str, Any] | None:
-    slug = f"{result.get('repository_owner')}__{result.get('repository_name')}"
-    for relative, document in view.inventories.items():
-        if Path(relative).stem == slug:
-            return document
-    return None
+    return view.inventories.get(f"file_inventory/{artifact_slug(result)}.json")
 
 
 def project_view(view: ImmutableRunView, run_dir: Path) -> dict[str, Any]:
@@ -669,11 +683,8 @@ def project_view(view: ImmutableRunView, run_dir: Path) -> dict[str, Any]:
     # Ordered by logical identity. `repository_url` is nullable in Artifact
     # 1.7, so ordering on it would fail outright for a local subject and, worse,
     # would key the projection on a locator rather than an identity.
-    repositories.sort(
-        key=lambda item: (
-            str(item["identity"].get("subject_key") or "").casefold(),
-            _serialize(item),
-        )
+    _ordered_by_identity(
+        repositories, key=lambda item: str(item["identity"].get("subject_key") or "").casefold(),
     )
 
     return {

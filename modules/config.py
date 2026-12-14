@@ -18,8 +18,9 @@ METRIC_CONTRACT_VERSION = "3.0.0"
 # Artifact Schema 1.7.0 introduces the subject identity and source model:
 # `subject_key` is the logical join key, `repository_url` becomes a nullable
 # locator, and `analysis_scope_hash` identifies the measured source scope.
-# Inventory Schema 1.7.0 is unchanged from the 1.6 pairing.
-INVENTORY_SCHEMA_VERSION = "1.7.0"
+# Inventory 1.8 records absent language on unmeasured files and unknown
+# byte counts on skipped links, submodules and read failures.
+INVENTORY_SCHEMA_VERSION = "1.8.0"
 # Artifact Schema 1.9.0 adds per-callable complexity: a callables artifact
 # family, per-file structural/nloc status and callable_count on the contribution
 # ledger, and a repository complexity summary.
@@ -32,21 +33,23 @@ INVENTORY_SCHEMA_VERSION = "1.7.0"
 #
 # This is a RUN-BUNDLE FORMAT boundary, not a metric-definition change. Nothing
 # below moves: Metric Contract stays 3.0.0, Complexity Contract stays 2.0.0,
-# Inventory Schema stays 1.7.0, Exclusion Policy stays 1.5.0, and `analysis.json`
+# Exclusion Policy stays 1.5.0, and `analysis.json`
 # keeps its unchanged 1.10 measurement schema. Qualification reads measurement
 # statuses and identities; it writes nothing back.
 # Installed wheels do
 # not live in a Git worktree, so Git dirty state is nullable and accompanied by
 # an explicit provenance kind/state plus a digest of installed evaluator bytes.
-# No metric, inventory, complexity, exclusion, or qualification semantics move.
-ARTIFACT_SCHEMA_VERSION = "1.12.0"
+# Artifact 1.13 pairs with Inventory 1.8 and corrects Git object IDs in the
+# normalized input, contribution and retry rows. The measurement contracts
+# remain unchanged.
+ARTIFACT_SCHEMA_VERSION = "1.13.0"
 # Complexity Contract is versioned separately from Metric Contract, which stays
 # 3.0.0. `metric_contract_version` is a BLOCKING comparability dimension in
 # `metrolith diff`; folding complexity into it would refuse every comparison
 # against every run ever produced, for a metric family the four benchmark
 # metrics do not depend on.
 COMPLEXITY_CONTRACT_VERSION = "2.0.0"
-PROGRAM_VERSION = "4.0.1"
+PROGRAM_VERSION = "4.1.0"
 
 # The fixed profile every R0 qualification decision is made under. It asks
 # whether the selected supported scope adequately represents first-party
@@ -96,6 +99,7 @@ SUPPORTED_EXTENSIONS = {
     ".go": "Go",
 }
 SUPPORTED_LANGUAGES = ("Java", "JavaScript", "TypeScript", "Python", "Go")
+DEFAULT_GIT_TIMEOUT_SECONDS = 900
 
 
 _ENVIRONMENT_WARNINGS_EMITTED: set[tuple[str, ...]] = set()
@@ -278,7 +282,7 @@ class AnalysisConfig:
     )
     workers: int = 1
     log_level: str = "INFO"
-    git_timeout_seconds: int = 900
+    git_timeout_seconds: int = DEFAULT_GIT_TIMEOUT_SECONDS
     git_retries: int = 3
     acquisition_deadline_seconds: int = 1800
     download_timeout_seconds: int = 120
@@ -348,7 +352,8 @@ class AnalysisConfig:
                 )
             ),
             "git_timeout_seconds": _env_int(
-                "METROLITH_GIT_TIMEOUT", "ARCHLENS_GIT_TIMEOUT", "ARCH_BENCH_GIT_TIMEOUT", 900,
+                "METROLITH_GIT_TIMEOUT", "ARCHLENS_GIT_TIMEOUT", "ARCH_BENCH_GIT_TIMEOUT",
+                DEFAULT_GIT_TIMEOUT_SECONDS,
                 environment=env,
             ),
             "git_retries": _env_int(

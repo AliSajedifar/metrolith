@@ -1,4 +1,6 @@
+import argparse
 import csv
+import io
 import os
 import tempfile
 import unittest
@@ -9,6 +11,24 @@ import pipeline
 from modules.config import AnalysisConfig
 from modules.export_csv import export_catalog
 from modules.fact_sheet import generate_fact_sheet
+
+
+class CommandRegistrationTests(unittest.TestCase):
+    def test_selected_command_preserves_the_full_parser_help_and_options(self):
+        def commands(parser):
+            return next(
+                action.choices for action in parser._actions
+                if isinstance(action, argparse._SubParsersAction)
+            )
+
+        complete = commands(pipeline.build_cli())
+        for name, parser in complete.items():
+            with self.subTest(command=name):
+                selected = commands(pipeline.build_cli(for_command=name))
+                self.assertEqual(selected[name].format_help(), parser.format_help())
+        self.assertEqual(
+            set(commands(pipeline.build_cli(for_command="unknown"))), set(complete)
+        )
 
 
 class PipelineInputTests(unittest.TestCase):
@@ -452,6 +472,53 @@ class PipelineInputTests(unittest.TestCase):
         self.assertEqual(performance.auxiliary_warning_seconds, 5)
         self.assertEqual(performance.heartbeat_seconds, 2)
         self.assertTrue(performance.full_inventory)
+
+    def test_analysis_options_override_environment_for_both_entry_points(self):
+        parser = pipeline.build_cli()
+        defaults = {
+            "METROLITH_FULL_INVENTORY": "true",
+            "METROLITH_MAX_SOURCE_FILE_SIZE": "1024",
+            "METROLITH_GIT_TIMEOUT": "123",
+        }
+        with patch.dict(os.environ, defaults):
+            for args in (["run", "--repo", "https://github.com/acme/app"], ["analyze", "."]):
+                with self.subTest(command=args[0]):
+                    inherited = pipeline._config_from_args(parser.parse_args(args))
+                    self.assertTrue(inherited.full_inventory)
+                    self.assertEqual(inherited.max_source_file_size_bytes, 1024)
+                    self.assertEqual(inherited.git_timeout_seconds, 123)
+                    options = parser.parse_args([
+                        *args, "--no-full-inventory", "--max-source-file-size", "2048",
+                        "--git-timeout", "17", "--expected-language", "TypeScript",
+                    ])
+                    config = pipeline._config_from_args(options)
+                    self.assertFalse(config.full_inventory)
+                    self.assertEqual(config.max_source_file_size_bytes, 2048)
+                    self.assertEqual(config.git_timeout_seconds, 17)
+                    self.assertEqual(options.expected_language, "typescript")
+        for flag, value in (("--git-timeout", "-1"), ("--max-source-file-size", "0")):
+            with self.subTest(option=flag), patch("sys.stderr"), self.assertRaises(SystemExit) as exc:
+                parser.parse_args(["analyze", ".", flag, value])
+            self.assertEqual(exc.exception.code, 2)
+
+    def test_bad_live_configuration_is_diagnosed_and_replay_stays_offline(self):
+        with patch.dict(os.environ, {"METROLITH_MAX_SOURCE_FILE_SIZE": "zero"}):
+            def invoke(*args):
+                errors = io.StringIO()
+                with patch("sys.argv", ["metrolith", *args]), patch("sys.stderr", errors):
+                    with self.assertRaises(SystemExit) as exc:
+                        pipeline._main()
+                return exc.exception.code, errors.getvalue()
+
+            code, errors = invoke("sensitivity", ".")
+            self.assertEqual(code, 2)
+            self.assertIn("METROLITH_MAX_SOURCE_FILE_SIZE", errors)
+            for command in ("evolution", "sensitivity", "backtest", "lineage"):
+                with self.subTest(command=command):
+                    code, errors = invoke(command, "--from-json", "missing.json", "--git-timeout", "17")
+                    self.assertEqual(code, 2)
+                    self.assertIn("workspace", errors)
+                    self.assertNotIn("METROLITH_MAX_SOURCE_FILE_SIZE", errors)
 
     def test_menu_exits_cleanly_on_end_of_input(self):
         output = []

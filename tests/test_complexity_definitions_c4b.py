@@ -12,7 +12,6 @@ import unittest
 from validation.differential.complexity_definitions import (
     CLASSIFICATIONS,
     DOCUMENTED,
-    EXACT,
     LANGUAGES,
     METRICS,
     NOT_EVALUABLE,

@@ -27,7 +27,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from modules.repository_input import RepositorySpec
+from modules.config import DEFAULT_GIT_TIMEOUT_SECONDS
+from modules.repository_input import RepositorySpec, duplicate_representatives
+from modules.subject import SubjectIdentity, resolve_subject_identity, subject_key_of
 
 # Column order is fixed by normalized_input_row-1.5.schema.json.
 NORMALIZED_INPUT_COLUMNS = (
@@ -67,26 +69,25 @@ DISPOSITION_FAILED_ACQUISITION = "failed_acquisition"
 DISPOSITION_NOT_ATTEMPTED = "not_attempted"
 
 
-
-def _spec_subject_key(spec) -> str:
-    """Logical identity for one input spec, local or remote."""
-    from modules.subject import resolve_subject_identity
+def spec_identity(
+    spec: RepositorySpec, *, timeout: int = DEFAULT_GIT_TIMEOUT_SECONDS,
+) -> SubjectIdentity:
+    """Resolve the identity once for normalization, measurement and reporting."""
     from modules.vocabularies import SourceMode
 
-    if getattr(spec, "is_local", False):
-        from pathlib import Path as _Path
+    path = Path(spec.local_path) if spec.local_path is not None else None
+    mode = SourceMode.REMOTE_GIT_REVISION
+    if path is not None:
+        from modules.local_source import classify_local_source
 
-        return resolve_subject_identity(
-            source_mode=SourceMode.LOCAL_WORKTREE_SNAPSHOT,
-            explicit_subject_key=getattr(spec, "subject_key", None),
-            repository_url=spec.url or None,
-            local_path=_Path(spec.local_path),
-        ).subject_key
+        mode = classify_local_source(path, revision=spec.revision, timeout=timeout)
     return resolve_subject_identity(
-        source_mode=SourceMode.REMOTE_GIT_REVISION,
-        explicit_subject_key=getattr(spec, "subject_key", None),
-        repository_url=spec.url,
-    ).subject_key
+        source_mode=mode,
+        explicit_subject_key=spec.subject_key,
+        repository_url=spec.url or None,
+        local_path=path,
+        timeout=timeout,
+    )
 
 
 @dataclass
@@ -197,40 +198,48 @@ class NormalizationResult:
         return [row.as_row(aggregate) for row in self.rows]
 
 
-def _file_identity(path: Path) -> tuple[str, str]:
-    """Return ``(logical_id, sha256)``.
-
-    The logical id is the file name only. Plan section 11.3 forbids storing an
-    absolute source-input path in a portable field, and a run directory is meant
-    to be movable between machines.
-    """
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return Path(path).name, digest.hexdigest()
+def _source_ids(hashes: Mapping[str, str]) -> dict[str, str]:
+    """Give equally named files distinct portable IDs independent of input order."""
+    groups: dict[str, list[str]] = {}
+    for path in hashes:
+        groups.setdefault(Path(path).name, []).append(path)
+    ids = {}
+    for name, paths in groups.items():
+        if len(paths) == 1:
+            ids[paths[0]] = name
+            continue
+        for index, path in enumerate(sorted(paths, key=lambda p: (hashes[p], p)), start=1):
+            ids[path] = f"{name}#{index}"
+    return ids
 
 
 def normalize_specs(
-    specs: Sequence[RepositorySpec], *, source_files: Mapping[str, str] | None = None
+    specs: Sequence[RepositorySpec], *, source_files: Mapping[str, str] | None = None,
+    identities: Sequence[SubjectIdentity] | None = None,
 ) -> NormalizationResult:
     """Build the complete population from already-parsed specs.
 
     ``specs`` must be every accepted row **before** disabled filtering and
     duplicate collapsing, in source order.
     """
-    result = NormalizationResult(source_files=dict(source_files or {}))
-    representative_by_url: dict[str, int] = {}
+    source_ids = _source_ids(source_files or {})
+    result = NormalizationResult(source_files={
+        source_ids[path]: value for path, value in (source_files or {}).items()
+    })
+    if identities is None:
+        identities = [spec_identity(spec) for spec in specs]
+    duplicates = duplicate_representatives(specs, (item.subject_key for item in identities))
 
     for index, spec in enumerate(specs):
-        key = spec.url.lower()
-        file_id = Path(spec.input_file).name if spec.input_file else "<inline>"
+        file_id = source_ids.get(spec.input_file) or (
+            Path(spec.input_file).name if spec.input_file else "<inline>"
+        )
         row = NormalizedInputRow(
             source_input_file_id=file_id,
             source_input_file_sha256=result.source_files.get(file_id, "0" * 64),
             original_row_index=index,
             original_input_line=spec.input_line or None,
-            subject_key=_spec_subject_key(spec),
+            subject_key=identities[index].subject_key,
             canonical_url=spec.url or None,
             architecture_metadata=spec.architecture_type,
             expected_language=spec.expected_language,
@@ -240,10 +249,8 @@ def normalize_specs(
             notes=spec.notes or "",
         )
 
-        previous = representative_by_url.get(key)
-        if previous is None:
-            representative_by_url[key] = index
-        else:
+        previous = duplicates.get(index)
+        if previous is not None:
             row.duplicate_classification = DUPLICATE_IDENTICAL
             row.duplicate_representative_source_row = previous
             row.execution_disposition = DISPOSITION_SKIPPED_DUPLICATE
@@ -251,10 +258,7 @@ def normalize_specs(
                 f"identical duplicate of source row {previous}; dropped from execution "
                 "and retained here for population completeness"
             )
-            for candidate in result.rows:
-                if candidate.original_row_index == previous:
-                    candidate.duplicate_classification = DUPLICATE_REPRESENTATIVE
-                    break
+            result.rows[previous].duplicate_classification = DUPLICATE_REPRESENTATIVE
 
         if not row.normalized_enabled and row.duplicate_classification != DUPLICATE_IDENTICAL:
             row.execution_disposition = DISPOSITION_SKIPPED_DISABLED
@@ -271,18 +275,12 @@ def normalize_input_files(paths: Iterable[str | Path]) -> NormalizationResult:
     Conflicting duplicates raise :class:`InputValidationError` exactly as before;
     they are fatal input validation and no ledger is produced.
     """
-    from modules.repository_input import load_repositories_csv, parse_repository_rows
+    from modules.repository_input import parse_repository_rows
 
-    ordered = [Path(item) for item in paths]
-    source_files = dict(_file_identity(path) for path in ordered)
-
+    source_files: dict[str, str] = {}
     specs: list[RepositorySpec] = []
-    for path in ordered:
-        # The conflicting-duplicate check lives in load_repositories_csv and
-        # must still fire: a conflicting duplicate is fatal input validation and
-        # no ledger may be produced for it (plan section 11.1).
-        load_repositories_csv(path, include_disabled=True)
-        specs.extend(parse_repository_rows(path))
+    for path in paths:
+        specs.extend(parse_repository_rows(path, source_hashes=source_files))
 
     return normalize_specs(specs, source_files=source_files)
 
@@ -291,29 +289,25 @@ def apply_results(
     result: NormalizationResult, repository_results: Sequence[Mapping[str, Any]]
 ) -> None:
     """Fold executed repository outcomes back into the ledger."""
-    by_url = {
-        str(item.get("repository_url")): item
-        for item in repository_results
-        if item.get("repository_url")
-    }
-    for row in result.rows:
-        outcome = by_url.get(row.canonical_url)
+    by_subject = {subject_key_of(item): item for item in repository_results}
+    for row in result.executing_rows():
+        outcome = by_subject.get(row.subject_key)
         if outcome is None:
-            continue
-        if row.duplicate_classification == DUPLICATE_IDENTICAL:
             continue
 
         acquisition = outcome.get("acquisition") or {}
-        analyzed = acquisition.get("analyzed_commit_sha")
+        analyzed = acquisition.get("analyzed_commit_sha") or None
         row.resolved_sha = acquisition.get("resolved_commit_sha") or analyzed
         row.analyzed_sha = analyzed
-        row.commit_verification_state = str(
-            acquisition.get("commit_verification_status") or "not_evaluable"
+        verification = acquisition.get("commit_verification_status")
+        row.commit_verification_state = (
+            verification if verification in {"verified", "unverified", "mismatch", "not_applicable"}
+            else "not_evaluable"
         )
         # The requested SHA is never overwritten by what was resolved; it is
         # what the input asked for and must survive a failed acquisition.
         if row.requested_sha is None:
-            row.requested_sha = outcome.get("requested_commit_sha")
+            row.requested_sha = outcome.get("requested_commit_sha") or acquisition.get("requested_commit_sha")
 
         status = outcome.get("analysis_status")
         if status == "failed" and not analyzed:
@@ -338,7 +332,7 @@ def derive_frozen_rows(result: NormalizationResult) -> list[dict[str, Any]]:
     for row in result.rows:
         if row.duplicate_classification == DUPLICATE_IDENTICAL:
             continue
-        if not row.analyzed_sha or row.commit_verification_state != "verified":
+        if not row.canonical_url or not row.analyzed_sha or row.commit_verification_state != "verified":
             continue
         rows.append({
             "url": row.canonical_url,
@@ -365,7 +359,7 @@ def derive_retry_rows(result: NormalizationResult) -> list[dict[str, Any]]:
     for row in result.rows:
         if row.duplicate_classification == DUPLICATE_IDENTICAL:
             continue
-        if not row.normalized_enabled:
+        if not row.normalized_enabled or not row.canonical_url:
             continue
         if row.execution_disposition not in {
             DISPOSITION_EXECUTED, DISPOSITION_FAILED_ACQUISITION

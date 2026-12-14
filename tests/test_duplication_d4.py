@@ -32,8 +32,6 @@ def evaluation(corpus_state):
 
 
 def test_d4_baseline_and_d5_product_integration_boundary():
-    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "4.0.1"' in pyproject
     assert (ROOT / "modules" / "duplication" / "lexical.py").is_file()
     assert (ROOT / "modules" / "duplication" / "structural.py").is_file()
     assert (ROOT / "modules" / "duplication" / "grouping.py").is_file()
@@ -42,9 +40,10 @@ def test_d4_baseline_and_d5_product_integration_boundary():
     # authorized D5 standalone command. The frozen integrations remain absent.
     assert (ROOT / "modules" / "cli" / "duplication_command.py").is_file()
     assert (ROOT / "modules" / "duplication" / "output.py").is_file()
-    assert "duplication_command.add_parser" in (
-        ROOT / "pipeline.py"
-    ).read_text(encoding="utf-8")
+    from pipeline import build_cli
+
+    args = build_cli().parse_args(["duplication", ".", "--kind", "all"])
+    assert args.command == "duplication" and args.kind == "all"
 
 
 #: The ONLY schema locations that may mention duplication, as

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 #: Root of the provisioned reference environment.
-DEFAULT_ROOT = Path(os.environ.get("ARCHLENS_DIFFVAL_REFS", ".metrolith-reference"))
+DEFAULT_ROOT = Path(os.environ.get("ARCHLENS_DIFFVAL_REFS", ".metrolith-reference")).absolute()
 
 #: Exact pins. Changing any of these is a study-affecting change.
 PINS = {
@@ -36,11 +36,24 @@ PINS = {
     "python_reference_interpreter": "3.13.9",
 }
 
+
+def executable_name(name: str) -> str:
+    return f"{name}.exe" if os.name == "nt" else name
+
+
+# The entity, structural and cognitive references share one directory layout.
+# Keep paths absolute when a subprocess starts in its own build directory.
+PYTHON_PATH = Path("pyref/Scripts/python.exe" if os.name == "nt" else "pyref/bin/python")
+NODE_PATH = Path(f"node-v{PINS['node']}-win-x64/node.exe" if os.name == "nt" else "node/bin/node")
+GO_PATH = Path("go/bin") / executable_name("go")
+PMD_PATH = Path("pmd/pmd-bin-7.7.0/bin") / ("pmd.bat" if os.name == "nt" else "pmd")
+
+
 #: Where each pinned tool came from. Recorded so the environment can be rebuilt.
 PROVISIONING_SOURCES = {
-    "node": "https://nodejs.org/dist/v22.20.0/node-v22.20.0-win-x64.zip",
+    "node": "https://nodejs.org/dist/v22.20.0/" + ("node-v22.20.0-win-x64.zip" if os.name == "nt" else ""),
     "typescript": "npm registry: typescript@5.6.3",
-    "go": "https://go.dev/dl/go1.23.12.windows-amd64.zip",
+    "go": "https://go.dev/dl/" + ("go1.23.12.windows-amd64.zip" if os.name == "nt" else "#go1.23.12"),
     "parso": "PyPI: parso==0.8.7, installed into a dedicated venv",
     "python_reference_interpreter": (
         "venv created from the ArchLens acceptance interpreter; the acceptance "
@@ -70,11 +83,11 @@ class Tool:
 
 
 def _root() -> Path:
-    return Path(os.environ.get("ARCHLENS_DIFFVAL_REFS", str(DEFAULT_ROOT)))
+    return Path(os.environ.get("ARCHLENS_DIFFVAL_REFS", str(DEFAULT_ROOT))).absolute()
 
 
 def node_executable() -> Path | None:
-    candidate = _root() / f"node-v{PINS['node']}-win-x64" / "node.exe"
+    candidate = _root() / NODE_PATH
     if candidate.is_file():
         return candidate
     found = shutil.which("node")
@@ -82,7 +95,7 @@ def node_executable() -> Path | None:
 
 
 def go_executable() -> Path | None:
-    candidate = _root() / "go" / "bin" / "go.exe"
+    candidate = _root() / GO_PATH
     if candidate.is_file():
         return candidate
     found = shutil.which("go")
@@ -90,8 +103,27 @@ def go_executable() -> Path | None:
 
 
 def python_reference_executable() -> Path | None:
-    candidate = _root() / "pyref" / "Scripts" / "python.exe"
+    candidate = _root() / PYTHON_PATH
     return candidate if candidate.is_file() else None
+
+
+def python_package_available(name: str) -> bool:
+    """Distinguish a missing optional package from a broken reference process."""
+    executable = python_reference_executable()
+    if executable is None:
+        return False
+    probe = subprocess.run(
+        [
+            str(executable), "-B", "-c",
+            "from importlib.util import find_spec; import sys; "
+            "print(int(find_spec(sys.argv[1]) is not None))",
+            name,
+        ],
+        capture_output=True, text=True, timeout=120, check=True,
+    )
+    if probe.stdout.strip() not in {"0", "1"}:
+        raise ValueError(f"unexpected response while checking for {name}")
+    return probe.stdout.strip() == "1"
 
 
 def node_modules_root() -> Path:
@@ -109,11 +141,15 @@ def _probe(name: str, executable: Path | None, arguments: list[str],
     try:
         completed = subprocess.run(
             [str(executable), *arguments], capture_output=True, text=True,
-            timeout=120,
+            timeout=120, env=dict(os.environ, GOTOOLCHAIN="local", GOPROXY="off")
+            if name == "go" else None,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return Tool(name, executable, None, False,
                     f"{name} could not be executed: {type(exc).__name__}: {exc}")
+    if completed.returncode:
+        return Tool(name, executable, None, False,
+                    f"{name} version probe failed with exit code {completed.returncode}")
     raw = (completed.stdout or completed.stderr or "").strip()
     version = extract(raw)
     if version is None:
@@ -132,7 +168,7 @@ def _probe(name: str, executable: Path | None, arguments: list[str],
 def node_tool() -> Tool:
     return _probe(
         "node", node_executable(), ["--version"],
-        lambda raw: raw.lstrip("v").split()[0] if raw else None,
+        lambda raw: raw.removeprefix("v").strip() or None,
     )
 
 

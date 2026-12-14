@@ -246,13 +246,13 @@ class SourceCompositionLanguageTests(unittest.TestCase):
         from modules.summary import render_summary
 
         result = _result(_composition(code=5, comment=1, blank=1))
-        result["repository_url"] = "https://example.invalid/‮evil|pipe"
+        result["repository_url"] = "https://example.invalid/\u202eevil|pipe"
         text = render_summary(
             {"run_id": "r"}, [result], outcome="complete", integrity_status="completed"
         )
         self.assertIn("### Source composition", text)
         # The bidirectional override is rendered visibly, not passed through.
-        self.assertNotIn("‮", text)
+        self.assertNotIn("\u202e", text)
         self.assertIn("\\u202e", text)
 
     def test_a_unicode_blank_line_convention_is_documented(self):
@@ -661,7 +661,7 @@ class ChangedCodeMarkdownTests(unittest.TestCase):
     def test_a_control_character_is_rendered_visibly(self):
         from modules.changed_code import _code_span
 
-        self.assertIn("\\u202e", _code_span("evil‮text"))
+        self.assertIn("\\u202e", _code_span("evil\u202etext"))
 
 
 class DossierAuthorityTests(unittest.TestCase):

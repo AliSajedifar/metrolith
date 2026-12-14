@@ -1,0 +1,33 @@
+{
+  "format": "metrolith-lineage-events",
+  "format_version": "1.0.0",
+  "tool": "Metrolith Texar walkthrough",
+  "tool_version": "1",
+  "events": [
+    {
+      "id": "texar-get-class",
+      "action": "extract",
+      "review": "accepted",
+      "parent": "4b1f3335b3aea218de54d22dea5b05a4d1faa908",
+      "child": "0b93811a3ed5b8098190ada79695b86397372e8b",
+      "caller_before": {
+        "path": "txtgen/core/utils.py",
+        "qualified_name": "get_instance",
+        "start_line": 21,
+        "end_line": 55
+      },
+      "caller_after": {
+        "path": "txtgen/core/utils.py",
+        "qualified_name": "get_instance",
+        "start_line": 50,
+        "end_line": 74
+      },
+      "helper": {
+        "path": "txtgen/core/utils.py",
+        "qualified_name": "get_class",
+        "start_line": 22,
+        "end_line": 47
+      }
+    }
+  ]
+}

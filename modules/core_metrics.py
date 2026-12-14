@@ -7,8 +7,8 @@ import io
 import re
 import tokenize
 from collections import Counter
-from dataclasses import dataclass
-from typing import Any, Iterable
+from dataclasses import dataclass, field
+from typing import Any
 
 from modules.config import (
     COMPLEXITY_CONTRACT_VERSION,
@@ -23,20 +23,19 @@ from modules.source_frontend import (
     TYPESCRIPT_COMPATIBILITY_EXTENSIONS,
     ParserRegistry,
     ParserUnavailableError,
+    SelectedSyntax,
     SourceEncodingError,
-    TreeCandidate as _TreeCandidate,
     _rewrite_json_import_assertions,
     _rewrite_raw_jsx_ampersands,
     _rewrite_reserved_jsx_attributes,
     _rewrite_typescript_keyword_parameters,
     grammar_identity as _grammar_identity,
-    javascript_compatibility_parse as _javascript_compatibility_parse,
+    javascript_compatibility_parse as _javascript_compatibility_parse,  # noqa: F401 - C0 compatibility API
     malformed_counts as _malformed_counts,
-    parser_compatible_source as _parser_compatible_source,
     select_syntax,
     successfully_parsed_byte_coverage as _successfully_parsed_byte_coverage,
-    typescript_compatibility_parse as _typescript_compatibility_parse,
-    validate_parser_initialization,
+    typescript_compatibility_parse as _typescript_compatibility_parse,  # noqa: F401 - C0 compatibility API
+    validate_parser_initialization as validate_parser_initialization,
 )
 
 
@@ -319,28 +318,25 @@ def _tree_diagnostic(
     return diagnostic
 
 
-def _tree_comment_masked(source: bytes, root: Any) -> bytes:
-    """Blank every comment byte, preserving length and line structure.
+_BLANK_COMMENT = bytes(value if value in (10, 13) else 32 for value in range(256))
 
-    Split out from `_tree_comment_loc` so per-callable NLOC can classify a line
-    span using the SAME masked bytes the repository LOC metric counts. Producing
-    a second masking implementation is what would let function NLOC and
-    `lines_of_code` disagree about what a comment is.
-    """
-    masked = bytearray(source)
+
+def _tree_comment_masked(source: bytes, root: Any) -> bytes:
+    """Blank comment bytes for both LOC and NLOC, preserving CR/LF and offsets."""
+    masked = None
     for node in _iter_nodes(root):
         if "comment" in node.type:
-            for index in range(node.start_byte, node.end_byte):
-                if masked[index] not in (10, 13):
-                    masked[index] = 32
-    return bytes(masked)
+            if masked is None:
+                masked = bytearray(source)
+            span = slice(node.start_byte, node.end_byte)
+            masked[span] = source[span].translate(_BLANK_COMMENT)
+    return bytes(masked) if masked is not None else source
 
 
-def _tree_comment_loc(source: bytes, root: Any) -> dict[str, int]:
-    return _classify_lines(
-        source.decode("utf-8", errors="replace"),
-        _tree_comment_masked(source, root).decode("utf-8", errors="replace"),
-    )
+def _tree_texts(source: bytes, root: Any) -> tuple[str, str]:
+    text = source.decode("utf-8", errors="replace")
+    masked = _tree_comment_masked(source, root)
+    return text, text if masked is source else masked.decode("utf-8", errors="replace")
 
 
 def _python_comment_masked(text: str) -> tuple[str | None, str | None]:
@@ -765,12 +761,11 @@ class FileMetricResult:
     error_category: str | None = None
     diagnostic: dict[str, Any] | None = None
     recovery_diagnostic: dict[str, Any] | None = None
-    # Complexity Contract 1.0.0 (milestone C1). Carried on the result but not yet
-    # aggregated or persisted: that is Artifact Schema 1.9.0 work and is
-    # deliberately not started here, so run artifacts stay byte-identical.
     callables: list[Any] | None = None
     structural_complexity_status: str = "not_applicable"
     nloc_status: str = "not_applicable"
+    # Opt-in, short-lived syntax for consumers fingerprinting the same blob.
+    syntax: SelectedSyntax | None = field(default=None, compare=False, repr=False)
 
     @property
     def status(self) -> str:
@@ -828,6 +823,8 @@ def _analyze_file(
     source: bytes,
     registry: ParserRegistry,
     inventory: RepositoryInventory,
+    *,
+    retain_syntax: bool = False,
 ) -> FileMetricResult:
     language = record.detected_language
     if record.encoding_error:
@@ -904,7 +901,7 @@ def _analyze_file(
             text, python_tree, python_parse_error, python_syntax_error
         )
         callable_result = _discover_callables(
-            "Python", python_tree, text.encode("utf-8"), record,
+            "Python", python_tree, selected_syntax.parser_source, record,
             "complete" if entities is not None else "failed",
             raw_text=text, masked_text=python_masked,
         )
@@ -934,6 +931,7 @@ def _analyze_file(
             callables=callable_result.records,
             structural_complexity_status=callable_result.structural_complexity_status,
             nloc_status=callable_result.nloc_status,
+            syntax=selected_syntax if retain_syntax else None,
         )
     try:
         selected_syntax = select_syntax(
@@ -966,7 +964,8 @@ def _analyze_file(
         primary_root = selected_syntax.primary_root
         root = selected_syntax.root
         entity_source = selected_syntax.selected_source
-        loc = _tree_comment_loc(parser_source, primary_root)
+        raw_text, masked_text = _tree_texts(parser_source, primary_root)
+        loc = _classify_lines(raw_text, masked_text)
         recovery_diagnostic = None
         unresolved_diagnostic = None
         if (
@@ -1103,11 +1102,11 @@ def _analyze_file(
         # NLOC is measured over the SELECTED tree's source: every compatibility
         # rewrite is a same-width in-place substitution, so line numbering is
         # preserved (verified in validation/complexity_c0_20260810).
-        entity_masked = _tree_comment_masked(entity_source, root)
+        if selected_syntax.selected_tree is not selected_syntax.primary_tree:
+            raw_text, masked_text = _tree_texts(entity_source, root)
         callable_result = _discover_callables(
             language, root, entity_source, record, entity_status,
-            raw_text=entity_source.decode("utf-8", errors="replace"),
-            masked_text=entity_masked.decode("utf-8", errors="replace"),
+            raw_text=raw_text, masked_text=masked_text,
         )
         return FileMetricResult(
             loc,
@@ -1123,6 +1122,7 @@ def _analyze_file(
             callables=callable_result.records,
             structural_complexity_status=callable_result.structural_complexity_status,
             nloc_status=callable_result.nloc_status,
+            syntax=selected_syntax if retain_syntax else None,
         )
     except SourceEncodingError as exc:
         record.encoding_error = str(exc)

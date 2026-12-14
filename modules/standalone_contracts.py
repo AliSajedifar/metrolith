@@ -1,6 +1,6 @@
 """Active standalone-output contract identities and validator discovery.
 
-Duplication, Changed-Code, and Hotspots are deliberately not Artifact schemas.
+Duplication, Changed-Code, Hotspots, Evolution, Sensitivity, Backtest and Lineage have independent formats.
 They nevertheless need one small authority for their active format identities,
 exact compatibility rule, and existing in-process validators.  This registry is
 not a migration system and does not alter historical documents.
@@ -26,6 +26,22 @@ DUPLICATION_CONTRACT_VERSION = "1.0.0"
 
 HOTSPOT_FORMAT = "archlens-hotspots"
 HOTSPOT_FORMAT_VERSION = "1.0.0"
+
+EVOLUTION_FORMAT = "metrolith-evolution"
+EVOLUTION_FORMAT_VERSION = "1.0.0"
+EVOLUTION_MATCHING_VERSION = "1.0.0"
+
+SENSITIVITY_FORMAT = "metrolith-sensitivity"
+SENSITIVITY_FORMAT_VERSION = "1.0.0"
+SENSITIVITY_CONTRACT_VERSION = "1.0.0"
+
+BACKTEST_FORMAT = "metrolith-backtest"
+BACKTEST_FORMAT_VERSION = "1.0.0"
+BACKTEST_CONTRACT_VERSION = "1.0.0"
+
+LINEAGE_FORMAT = "metrolith-lineage"
+LINEAGE_FORMAT_VERSION = "1.0.0"
+LINEAGE_CONTRACT_VERSION = "1.0.0"
 
 _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 
@@ -143,6 +159,34 @@ STANDALONE_CONTRACTS = build_contract_registry(
             HOTSPOT_FORMAT_VERSION,
             "modules.hotspots:validate_hotspot_document",
         ),
+        StandaloneContract(
+            EVOLUTION_FORMAT,
+            EVOLUTION_FORMAT_VERSION,
+            "modules.evolution:validate_document",
+            analysis_contract_version=EVOLUTION_MATCHING_VERSION,
+            analysis_contract_field="matching_contract_version",
+        ),
+        StandaloneContract(
+            SENSITIVITY_FORMAT,
+            SENSITIVITY_FORMAT_VERSION,
+            "modules.sensitivity:validate_document",
+            analysis_contract_version=SENSITIVITY_CONTRACT_VERSION,
+            analysis_contract_field="sensitivity_contract_version",
+        ),
+        StandaloneContract(
+            BACKTEST_FORMAT,
+            BACKTEST_FORMAT_VERSION,
+            "modules.backtest:validate_document",
+            analysis_contract_version=BACKTEST_CONTRACT_VERSION,
+            analysis_contract_field="backtest_contract_version",
+        ),
+        StandaloneContract(
+            LINEAGE_FORMAT,
+            LINEAGE_FORMAT_VERSION,
+            "modules.lineage:validate_document",
+            analysis_contract_version=LINEAGE_CONTRACT_VERSION,
+            analysis_contract_field="lineage_contract_version",
+        ),
     )
 )
 
@@ -207,14 +251,26 @@ def validate_contract_registry() -> list[dict[str, str | None]]:
 
 
 __all__ = [
+    "BACKTEST_CONTRACT_VERSION",
+    "BACKTEST_FORMAT",
+    "BACKTEST_FORMAT_VERSION",
+    "LINEAGE_CONTRACT_VERSION",
+    "LINEAGE_FORMAT",
+    "LINEAGE_FORMAT_VERSION",
     "CHANGED_CODE_FORMAT",
     "CHANGED_CODE_FORMAT_VERSION",
     "DUPLICATION_CONTRACT_VERSION",
     "DUPLICATION_FORMAT",
     "DUPLICATION_FORMAT_VERSION",
+    "EVOLUTION_FORMAT",
+    "EVOLUTION_FORMAT_VERSION",
+    "EVOLUTION_MATCHING_VERSION",
     "EXACT_VERSION_COMPATIBILITY",
     "HOTSPOT_FORMAT",
     "HOTSPOT_FORMAT_VERSION",
+    "SENSITIVITY_CONTRACT_VERSION",
+    "SENSITIVITY_FORMAT",
+    "SENSITIVITY_FORMAT_VERSION",
     "STANDALONE_CONTRACTS",
     "StandaloneContract",
     "StandaloneContractError",

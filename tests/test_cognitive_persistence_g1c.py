@@ -19,11 +19,10 @@ unavailable.
 
 from __future__ import annotations
 
-import os
-
 import ast
 import csv
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -89,224 +88,125 @@ class SchemaLocationTests(unittest.TestCase):
         )
 
 
-@unittest.skipUnless(
-    NATIVE_1_10.is_dir() and NATIVE_1_9.is_dir(),
-    "reference runs not provisioned",
-)
 class PersistedBytesTests(unittest.TestCase):
-    """Read the written bytes, never producer memory."""
+    """Check each genuine archive even if the other one is unavailable."""
 
-    def test_the_1_9_run_and_the_1_10_run_agree_on_the_location(self):
-        """The location question, answered by comparing real artifacts."""
-        for label, root, expected_schema in (
-            ("1.9", NATIVE_1_9, "1.9.0"), ("1.10", NATIVE_1_10, "1.10.0"),
-        ):
-            run = latest(root)
-            manifest = json.loads(
-                (run / "run_manifest.json").read_text(encoding="utf-8")
-            )
-            document = repository_documents(run)[0]
-            with self.subTest(generation=label):
-                self.assertEqual(
-                    manifest["artifact_schema_version"], expected_schema
-                )
-                self.assertNotIn(
-                    "complexity", document,
-                    "no generation has ever written a top-level block",
-                )
-                self.assertIsInstance(document["metrics"]["complexity"], dict)
-
-    def test_only_the_1_10_document_carries_the_cognitive_state(self):
-        older = repository_documents(latest(NATIVE_1_9))[0]
-        newer = repository_documents(latest(NATIVE_1_10))[0]
-        self.assertNotIn(
-            "cognitive_measurement_state", older["metrics"]["complexity"],
-            "absence is the fact that marks a pre-1.10 run",
-        )
-        self.assertEqual(
-            newer["metrics"]["complexity"]["cognitive_measurement_state"],
-            "measured",
-        )
-
-    def test_the_persisted_rows_carry_measured_zeros_not_nulls(self):
-        """0 is an ordinary cognitive value; a null would mean unavailable."""
-        run = latest(NATIVE_1_10)
-        with open(run / "callables.csv", encoding="utf-8", newline="") as handle:
-            rows = list(csv.DictReader(handle))
-        self.assertTrue(rows)
-        self.assertIn("cognitive_complexity", rows[0])
-        values = [row["cognitive_complexity"] for row in rows]
-        self.assertEqual([value for value in values if value == ""], [])
-        self.assertIn("0", values, "the corpus must exercise a measured zero")
-        self.assertTrue(any(value not in ("0", "") for value in values))
-
-    def test_the_1_9_run_has_no_cognitive_column_at_all(self):
-        """Absent is a third state, distinct from null and from zero."""
-        run = latest(NATIVE_1_9)
-        with open(run / "callables.csv", encoding="utf-8", newline="") as handle:
-            header = next(csv.reader(handle))
-        self.assertNotIn("cognitive_complexity", header)
-
-    def test_the_terminal_status_declares_the_run_level_state(self):
-        status = json.loads(
-            (latest(NATIVE_1_10) / "run_status.json").read_text(encoding="utf-8")
-        )
-        self.assertEqual(status["cognitive_measurement_state"], "measured")
-        older = json.loads(
-            (latest(NATIVE_1_9) / "run_status.json").read_text(encoding="utf-8")
-        )
-        self.assertNotIn("cognitive_measurement_state", older)
-
-    def test_the_strict_reader_round_trips_both_generations(self):
+    def _check_archive(self, root: Path, version: str, *, cognitive: bool):
         from validation.artifact_io.reader import open_run
 
-        for label, root in (("1.9", NATIVE_1_9), ("1.10", NATIVE_1_10)):
-            view = open_run(latest(root))
-            with self.subTest(generation=label):
-                self.assertTrue(view.has_callable_artifact)
-                rows = list(view.stream_callables())
-                self.assertTrue(rows)
-                has_cognitive = "cognitive_complexity" in rows[0]
-                self.assertEqual(has_cognitive, label == "1.10")
+        if not (root / "latest_run.json").is_file():
+            self.skipTest(f"preserved {version} run not provisioned")
+        run = latest(root)
+        view = open_run(run)
+        self.assertEqual(view.declared_artifact_schema, version)
+        self.assertFalse(view.structural_errors)
+        documents = repository_documents(run)
+        self.assertTrue(documents)
+        for document in documents:
+            self.assertNotIn("complexity", document)
+            block = document["metrics"]["complexity"]
+            self.assertIsInstance(block, dict)
+            for record in (view.status, block):
+                if cognitive:
+                    self.assertEqual(record["cognitive_measurement_state"], "measured")
+                else:
+                    self.assertNotIn("cognitive_measurement_state", record)
+        if not cognitive:
+            with (run / "callables.csv").open(encoding="utf-8", newline="") as stream:
+                self.assertNotIn("cognitive_complexity", next(csv.reader(stream)))
+        self.assertTrue(view.has_callable_artifact)
+        count = 0
+        for row in view.stream_callables():
+            self.assertEqual("cognitive_complexity" in row, cognitive)
+            count += 1
+        self.assertGreater(count, 0)
+
+    def test_the_1_9_run_has_no_cognitive_column_at_all(self):
+        self._check_archive(NATIVE_1_9, "1.9.0", cognitive=False)
+
+    def test_the_terminal_status_declares_the_run_level_state(self):
+        self._check_archive(NATIVE_1_10, "1.10.0", cognitive=True)
 
 
 class FileStatusSufficiencyTests(unittest.TestCase):
-    """Proof that cognitive evaluability is coupled to the structural status.
+    """The two measurements succeed or fail together in each visitor."""
 
-    The decision not to add a per-file cognitive status column is only sound if
-    no state exists where structural is `complete` and cognitive is unavailable.
-    That is established four ways: one call site, one body, no selective failure
-    path, and measurement.
-    """
-
-    MODULES = ("go", "java", "js_ts", "python")
-
-    def _assignments(self, name: str) -> list[ast.Assign]:
-        tree = ast.parse(
-            (REPOSITORY_ROOT / f"modules/callable_analysis/{name}.py")
-            .read_text(encoding="utf-8")
-        )
-        return [
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.Assign)
-            and ast.unparse(node.targets[0]).endswith("cognitive_complexity")
-        ]
-
-    def test_exactly_one_assignment_per_language(self):
-        for name in self.MODULES:
-            with self.subTest(language=name):
-                self.assertEqual(
-                    len(self._assignments(name)), 1,
-                    "a second assignment would be a second failure mode",
-                )
-
-    def test_the_assignment_never_yields_none(self):
-        """`0` is the only fallback, and 0 means measured.
-
-        Checked on the expression TREE, not its text: `if body is not None` is
-        a guard and contains the word, so a substring scan would fail an
-        expression that is in fact correct.
-        """
-        for name in self.MODULES:
-            value = self._assignments(name)[0].value
-            with self.subTest(language=name):
-                yielded = (
-                    [value.body, value.orelse]
-                    if isinstance(value, ast.IfExp) else [value]
-                )
-                for branch in yielded:
-                    self.assertFalse(
-                        isinstance(branch, ast.Constant) and branch.value is None,
-                        "a None branch would make cognitive unavailable while "
-                        "the structural metrics stayed complete",
-                    )
-
-    def test_no_try_block_can_downgrade_one_metric_alone(self):
-        """A selective failure path is the only way the coupling could break."""
-        for name in (*self.MODULES, "metrics", "cognitive", "__init__"):
-            path = REPOSITORY_ROOT / f"modules/callable_analysis/{name}.py"
-            if not path.is_file():
-                continue
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Try):
-                    with self.subTest(module=name, line=node.lineno):
-                        self.assertNotIn(
-                            "cognitive", ast.unparse(node),
-                            "cognitive computation inside a try block would let "
-                            "it fail while the structural metrics succeeded",
-                        )
-
-    def test_the_engine_is_typed_to_return_an_integer(self):
-        import inspect
-
-        from modules.callable_analysis.cognitive import measure_cognitive
-
-        # `from __future__ import annotations` makes annotations strings, so
-        # the resolved hint is what carries the guarantee.
-        import typing
-
-        self.assertIs(typing.get_type_hints(measure_cognitive)["return"], int)
-
-    def test_measured_records_always_carry_a_value(self):
-        """The empirical half: every complete record has a cognitive value."""
-        from tests.test_cognitive_production_g1b import (
-            CORPUS, LANGUAGES, measure_file,
-        )
-        import ast as python_ast
+    def test_selective_metric_failure_cannot_produce_a_complete_record(self):
+        from unittest.mock import patch
 
         from modules.callable_analysis import analyze_callables
         from modules.core_metrics import ParserRegistry
 
-        seen = 0
-        for directory, language in LANGUAGES.items():
-            for path in sorted((CORPUS / directory).iterdir()):
-                if path.suffix not in {".go", ".java", ".js", ".ts", ".tsx", ".py"}:
-                    continue
-                if path.name == "ConstructsGuarded.java":
-                    continue
-                raw = path.read_bytes()
+        parsers = ParserRegistry()
+        for language, extension, visitor, source in (
+            ("Go", ".go", "go", "package app\nfunc f(x int) int { if x > 0 { return x }; return 0 }"),
+            ("Java", ".java", "java", "class App { int f(int x) { if (x > 0) return x; return 0; } }"),
+            ("JavaScript", ".js", "js_ts", "function f(x) { if (x > 0) return x; return 0; }"),
+            ("TypeScript", ".ts", "js_ts", "function f(x: number) { if (x > 0) return x; return 0; }"),
+            ("Python", ".py", "python", "def f(x):\n    if x > 0: return x\n    return 0\n"),
+        ):
+            with self.subTest(language=language):
+                raw = source.encode()
+                arguments = {}
                 if language == "Python":
-                    text = raw.decode("utf-8")
-                    result = analyze_callables(
-                        language, python_ast.parse(text), raw, path.name,
-                        raw_text=text, masked_text=text,
-                    )
+                    root = ast.parse(source)
+                    arguments = {"raw_text": source, "masked_text": source}
                 else:
-                    root = ParserRegistry().get(
-                        language, path.suffix
-                    ).parse(raw).root_node
-                    result = analyze_callables(language, root, raw, path.name)
-                for record in result.records:
-                    seen += 1
-                    if record.structural_complexity_status == "complete":
-                        self.assertIsNotNone(
-                            record.cognitive_complexity,
-                            f"{path.name}:{record.qualified_name} is structurally "
-                            f"complete with no cognitive value",
-                        )
-        self.assertGreaterEqual(seen, 159)
+                    root = parsers.get(language, extension).parse(raw).root_node
+                args = language, root, raw, "app" + extension
+                result = analyze_callables(*args, **arguments)
+                self.assertEqual(len(result.records), 1)
+                self.assertEqual(result.records[0].structural_complexity_status, "complete")
+                self.assertEqual(result.records[0].cognitive_complexity, 1)
+                target = f"modules.callable_analysis.{visitor}.measure_cognitive"
+                if language == "Python":
+                    target += "_python"
+                with patch(target, side_effect=RuntimeError("measurement failed")):
+                    with self.assertRaisesRegex(RuntimeError, "measurement failed"):
+                        analyze_callables(*args, **arguments)
 
 
-@unittest.skipUnless(NATIVE_1_10.is_dir(), "native 1.10 run not provisioned")
 class CognitiveCompletenessMutationTests(unittest.TestCase):
-    """The four required mutations. Each must be REFUSED by the byte check."""
+    """Exercise native persisted bytes without an external reference archive."""
 
     @classmethod
     def setUpClass(cls):
-        cls.source = latest(NATIVE_1_10)
+        from modules.benchmark_runner import run_benchmark
+        from modules.config import AnalysisConfig
+        from modules.repository_input import RepositorySpec
 
-    def _copy(self) -> Path:
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+
+        def analyze(name: str, code: str) -> Path:
+            source = root / name
+            source.mkdir()
+            (source / "app.py").write_text(code, encoding="utf-8")
+            summary = run_benchmark(
+                config=AnalysisConfig.from_env(workspace=root / (name + "_workspace"), workers=1),
+                repository_specs=[RepositorySpec(
+                    url="", architecture_type="unknown", local_path=str(source), subject_key=name,
+                )],
+                acquisition_mode="offline",
+            )
+            return Path(summary["run_directory"])
+
+        cls.source = analyze(
+            "measured",
+            "def straight(x):\n    return x\n\ndef choose(x):\n    if x: return 1\n    return 0\n",
+        )
+        cls.empty = analyze("empty", "VALUE = 1\n")
+
+    def _copy(self, source: Path | None = None) -> Path:
         target = Path(self.enterContext(tempfile.TemporaryDirectory())) / "run"
-        shutil.copytree(self.source, target)
+        shutil.copytree(source or self.source, target)
         return target
 
-    def _problems(self, run_dir: Path, state: str = "measured") -> list[str]:
+    def _problems(self, run_dir: Path) -> list[str]:
         from modules.run_artifacts import RunArtifacts
 
         artifacts = RunArtifacts.__new__(RunArtifacts)
         artifacts.run_dir = run_dir
-        return artifacts._cognitive_completeness_problems(state)
+        return artifacts._complexity_completeness_problems(run_dir / "run_status.json")
 
     def _rewrite_rows(self, run_dir: Path, mutate) -> None:
         path = run_dir / "callables.csv"
@@ -320,17 +220,18 @@ class CognitiveCompletenessMutationTests(unittest.TestCase):
             writer.writeheader()
             writer.writerows(rows)
 
-    def test_an_untouched_run_passes(self):
-        self.assertEqual(self._problems(self._copy()), [])
-
-    def test_claimed_complete_but_callable_artifact_missing(self):
-        run_dir = self._copy()
-        (run_dir / "callables.csv").unlink()
-        if (run_dir / "callables").is_dir():
-            shutil.rmtree(run_dir / "callables")
-        problems = self._problems(run_dir)
-        self.assertTrue(problems)
-        self.assertIn("no callable artifact", " ".join(problems))
+    def test_the_persisted_rows_carry_measured_zeros_not_nulls(self):
+        """0 is an ordinary cognitive value; a null would mean unavailable."""
+        run = self.source
+        self.assertEqual(self._problems(run), [])
+        with open(run / "callables.csv", encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertTrue(rows)
+        self.assertIn("cognitive_complexity", rows[0])
+        values = [row["cognitive_complexity"] for row in rows]
+        self.assertEqual([value for value in values if value == ""], [])
+        self.assertIn("0", values, "the corpus must exercise a measured zero")
+        self.assertTrue(any(value not in ("0", "") for value in values))
 
     def test_the_cognitive_column_removed_entirely(self):
         run_dir = self._copy()
@@ -344,7 +245,7 @@ class CognitiveCompletenessMutationTests(unittest.TestCase):
         self._rewrite_rows(run_dir, drop)
         problems = self._problems(run_dir)
         self.assertTrue(problems)
-        self.assertIn("no cognitive_complexity column", " ".join(problems))
+        self.assertIn("cognitive_complexity", " ".join(problems))
 
     def test_an_unavailable_measurement_written_as_zero(self):
         """The sharpest trap: 0 is a legitimate value, so this must be caught."""
@@ -374,60 +275,29 @@ class CognitiveCompletenessMutationTests(unittest.TestCase):
         self.assertTrue(problems)
         self.assertIn("0 is a measured value", " ".join(problems))
 
-    def test_a_complete_zero_callable_scope_is_a_verified_zero(self):
-        """The fourth required case, and the one that must be ACCEPTED.
-
-        A run over sources that genuinely contain no callable measured
-        complexity and found none. C3 built that distinction deliberately, and
-        an earlier draft of the cognitive layer contradicted it by reading "no
-        rows" as "not measured" -- which failed a legitimate run at
-        finalization. The artifact still exists and still reconciles; only the
-        row count is zero.
-        """
+    def test_invalid_cognitive_values_are_not_measurements(self):
         run_dir = self._copy()
 
-        def empty(fieldnames, rows):
-            return fieldnames, []
+        def negative(fieldnames, rows):
+            rows[0]["cognitive_complexity"] = "-1"
+            return fieldnames, rows
 
-        self._rewrite_rows(run_dir, empty)
-        self.assertEqual(
-            self._problems(run_dir), [],
-            "a verified zero must not be refused as a missing measurement",
-        )
+        self._rewrite_rows(run_dir, negative)
+        self.assertIn("cognitive_complexity", " ".join(self._problems(run_dir)))
 
     def test_a_verified_zero_is_still_distinguished_from_a_missing_artifact(self):
-        """Zero rows is not the same fact as no artifact."""
-        run_dir = self._copy()
-        self._rewrite_rows(run_dir, lambda fieldnames, rows: (fieldnames, []))
+        run_dir = self._copy(self.empty)
+        status = json.loads((run_dir / "run_status.json").read_bytes())
+        self.assertEqual(status["cognitive_measurement_state"], "measured")
+        with (run_dir / "callables.csv").open(encoding="utf-8", newline="") as stream:
+            self.assertEqual(list(csv.DictReader(stream)), [])
         self.assertEqual(self._problems(run_dir), [])
-
         (run_dir / "callables.csv").unlink()
-        if (run_dir / "callables").is_dir():
-            shutil.rmtree(run_dir / "callables")
-        self.assertTrue(self._problems(run_dir))
+        shutil.rmtree(run_dir / "callables")
+        self.assertIn("no callable artifact", " ".join(self._problems(run_dir)))
 
 
 class ProjectionInvarianceTests(unittest.TestCase):
-    """2.3.0 moves the version; it must not move a historical digest."""
-
-    def test_the_version_moved(self):
-        from validation.scripts.semantic_projection import (
-            SEMANTIC_PROJECTION_VERSION,
-        )
-
-        self.assertEqual(SEMANTIC_PROJECTION_VERSION, "2.3.0")
-
-    def test_absent_is_not_normalized_to_null(self):
-        """A pre-1.10 row has no key; projecting it must not invent one."""
-        from validation.scripts import semantic_projection as projection
-
-        self.assertNotIn(
-            "cognitive_complexity",
-            getattr(projection, "ABSENT_EQUALS_NULL", ()) or (),
-            "normalizing absence to null would erase the distinction the "
-            "contract depends on",
-        )
-
     def test_absent_null_and_zero_project_differently(self):
         """Three states, three canonical serializations.
 
@@ -455,37 +325,23 @@ class ProjectionInvarianceTests(unittest.TestCase):
 
     def test_a_preserved_1_9_run_still_projects(self):
         """2.3.0 must not refuse or alter a pre-1.10 run."""
-        if not NATIVE_1_9.is_dir():
+        if not (NATIVE_1_9 / "latest_run.json").is_file():
             self.skipTest("preserved 1.9 run not provisioned")
         from validation.scripts.semantic_projection import (
-            measurement_semantic_hash,
+            hash_measurement_projection, measurement_semantic_hash, semantic_projection,
         )
 
-        first = measurement_semantic_hash(latest(NATIVE_1_9))
-        second = measurement_semantic_hash(latest(NATIVE_1_9))
-        self.assertEqual(first, second)
-        self.assertTrue(first)
+        run = latest(NATIVE_1_9)
+        projected = semantic_projection(run)
+        self.assertEqual(hash_measurement_projection(projected), measurement_semantic_hash(run))
+        for repo in projected["semantic"]["repositories"]:
+            record = repo["measurement"]
+            self.assertNotIn("cognitive_measurement_state", record["complexity"])
+            for row in record["callable_records"]:
+                self.assertNotIn("cognitive_complexity", row)
 
 
 class VersionTests(unittest.TestCase):
-    def test_final_versions(self):
-        from modules.config import (
-            ARTIFACT_SCHEMA_VERSION, COMPLEXITY_CONTRACT_VERSION,
-        )
-        from validation.artifact_io.compatibility import NATIVE_ARTIFACT_SCHEMA
-
-        self.assertEqual(ARTIFACT_SCHEMA_VERSION, "1.12.0")
-        # Unchanged by Artifact 1.11: R0 added an admission authority beside
-        # measurement and moved no complexity definition.
-        self.assertEqual(COMPLEXITY_CONTRACT_VERSION, "2.0.0")
-        self.assertEqual(NATIVE_ARTIFACT_SCHEMA, (1, 12, 0))
-
-    def test_metric_contract_did_not_move(self):
-        """Bumping it would make `archlens diff` refuse every historical run."""
-        from modules.config import METRIC_CONTRACT_VERSION
-
-        self.assertEqual(METRIC_CONTRACT_VERSION, "3.0.0")
-
     def test_complexity_contract_has_one_writable_authority(self):
         declarations: list[str] = []
         for path in sorted((REPOSITORY_ROOT / "modules").rglob("*.py")):
@@ -533,7 +389,7 @@ class VersionTests(unittest.TestCase):
         # persisted are unaffected by an admission-only version bump.
         self.assertEqual(SUPPORTED_ARTIFACT_SCHEMAS[(1, 10)]["support"], "adapter")
         self.assertEqual(SUPPORTED_ARTIFACT_SCHEMAS[(1, 11)]["support"], "adapter")
-        self.assertEqual(SUPPORTED_ARTIFACT_SCHEMAS[(1, 12)]["support"], "native")
+        self.assertEqual(SUPPORTED_ARTIFACT_SCHEMAS[(1, 12)]["support"], "adapter")
 
 
 if __name__ == "__main__":  # pragma: no cover

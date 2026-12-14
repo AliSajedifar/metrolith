@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import tomllib
 
-from prepare_pypi import interpreter_path, require, run, save
+from prepare_pypi import check_release_surface, interpreter_path, require, research_smoke, run, save
 from release_verify import ReleaseVerifier
 
 
@@ -30,11 +30,8 @@ def check(output: Path, validation_python: Path, *, skip_example: bool = False) 
     dist = output / "dist"
     wheel, = dist.glob("*.whl")
     sdist, = dist.glob("*.tar.gz")
-    run([validation_python, "-m", "twine", "check", "--strict", wheel, sdist], output, logs, "twine")
-    tests = ["tests/test_release_documentation.py", "tests/test_pypi_preparation.py",
-             "tests/test_final_release_hardening.py::FinalCliSurfaceTests::test_readme_links_to_reference_covering_the_audited_commands",
-             "tests/test_final_release_hardening.py::FinalCliSurfaceTests::test_public_reproducibility_claims_keep_the_three_boundaries"]
-    run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests], output / "source", logs, "focused-tests")
+    run([validation_python, "-I", "-m", "twine", "check", "--strict", wheel, sdist], output, logs, "twine")
+    check_release_surface(output / "source", logs)
     env = output / "installed-wheel"
     run([sys.executable, "-m", "venv", env], output, logs, "venv")
     python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -44,8 +41,11 @@ def check(output: Path, validation_python: Path, *, skip_example: bool = False) 
     run([python, "-m", "pip", "check"], output, logs, "pip-check")
     cli = [python, "-I", "-m", "pipeline"]
     for name, args in (("version", ["--version"]), ("help", ["--help"]), ("doctor", ["doctor", "--format", "text"])):
-        run([*cli, *args], output, logs, name)
+        result = run([*cli, *args], output, logs, name)
+        if name == "version":
+            require(result.strip() == f"Metrolith {version}", "installed version")
     identity = run([python, "-I", "-c", "from modules.benchmark_runner import _installed_source_sha256; print(_installed_source_sha256())"], output, logs, "installed-source-identity").strip()
+    require(len(identity) == 64 and len(bytes.fromhex(identity)) == 32, "installed source identity")
     if not skip_example:
         work = output / "example"
         work.mkdir()
@@ -55,12 +55,16 @@ def check(output: Path, validation_python: Path, *, skip_example: bool = False) 
             run([*cli, command, example], work, logs, command)
         code = "import json,sys; from pathlib import Path; from modules.ratchet.semantics import producer_from_manifest; print(json.dumps(producer_from_manifest(json.loads(Path(sys.argv[1]).read_bytes())).to_dict()))"
         producer = json.loads(run([python, "-I", "-c", code, example / "run_manifest.json"], output, logs, "producer"))
+        require(producer["program_version"] == version and
+                producer["evaluator_source_identity"] == "sha256:" + identity, "example producer identity")
+        research_smoke(python, output, logs, version)
     else:
         producer = None
     require(not run(["git", "status", "--porcelain"], repository, logs, "clean-after").strip(), "source changed")
     save(logs / "summary.json", {"source_sha": head, "version": version,
          "installed_source_sha256": identity, "producer": producer,
          "example": "NOT RUN (explicit local option)" if skip_example else "passed",
+         "research_smoke": "NOT RUN (explicit local option)" if skip_example else "passed",
          "full_engine_suite": "NOT RUN", "upload": "NONE"})
 
 

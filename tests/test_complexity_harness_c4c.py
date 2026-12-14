@@ -19,14 +19,12 @@ import unittest
 from pathlib import Path
 
 from validation.differential.reference.complexity_drivers import (
+    GO,
     GO_ADAPTER,
-    REFERENCE_ROOT,
     ScopeRefused,
     resolve_scope,
     write_listing,
 )
-
-GO = REFERENCE_ROOT / "go/bin/go.exe"
 
 
 class EmptyScopeRefusalTests(unittest.TestCase):
@@ -129,18 +127,14 @@ class ListingFileTests(unittest.TestCase):
 class GoEmptyOutputTests(unittest.TestCase):
     """A valid file with no canonical callable emits [], never null."""
 
-    _binary: Path | None = None
-
     @classmethod
-    def binary(cls) -> Path:
-        if cls._binary is None:
-            target = Path(tempfile.mkdtemp()) / "reference_complexity.exe"
-            subprocess.run(
-                [str(GO), "build", "-o", str(target), str(GO_ADAPTER)],
-                capture_output=True, text=True, check=True,
-            )
-            cls._binary = target
-        return cls._binary
+    def setUpClass(cls):
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.binary = root / ("reference_complexity" + GO.suffix)
+        subprocess.run(
+            [str(GO), "build", "-o", str(cls.binary), str(GO_ADAPTER)],
+            capture_output=True, text=True, check=True,
+        )
 
     def _analyze(self, source: str, use_listing: bool = False) -> dict:
         with tempfile.TemporaryDirectory() as directory:
@@ -148,9 +142,9 @@ class GoEmptyOutputTests(unittest.TestCase):
             path.write_text(source, encoding="utf-8", newline="")
             if use_listing:
                 listing = write_listing([str(path)], Path(directory) / "l.txt")
-                command = [str(self.binary()), "--list", str(listing)]
+                command = [str(self.binary), "--list", str(listing)]
             else:
-                command = [str(self.binary()), str(path)]
+                command = [str(self.binary), str(path)]
             completed = subprocess.run(
                 command, capture_output=True, text=True, check=True
             )

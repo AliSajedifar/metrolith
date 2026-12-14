@@ -60,7 +60,9 @@ class RepositoryDocumentVariant(str, Enum):
     INDETERMINATE = "indeterminate"
 
 
-# Artifact Schema 1.12.0 is the native target: it represents evaluator
+# Artifact 1.13.0 pairs with Inventory 1.8 and corrects tabular Git revision
+# fields. Metric definitions and the exclusion policy remain unchanged.
+# Artifact 1.12.0 represents evaluator
 # provenance honestly for both Git worktrees and installed distributions.
 # 1.11.0 remains readable through an adapter and retains the former
 # Git-worktree-only boolean dirty-state contract.
@@ -78,15 +80,20 @@ class RepositoryDocumentVariant(str, Enum):
 # the bundle gained a conditionally mandatory authoritative artifact and changed
 # three row contracts -- calling that 1.10 would let two bundles share a version
 # while having different mandatory artifacts.
-NATIVE_ARTIFACT_SCHEMA = (1, 12, 0)
+NATIVE_ARTIFACT_SCHEMA = (1, 13, 0)
 
 # Support decisions are keyed on (artifact major, artifact minor). Each entry
 # records the inventory schema the reviewed fixtures actually carry, so a
 # mismatched pairing is visible rather than assumed.
 SUPPORTED_ARTIFACT_SCHEMAS: dict[tuple[int, int], dict[str, Any]] = {
+    (1, 13): {
+        "inventory_schema": "1.8.0",
+        "support": "native",
+        "note": "Git object formats, abbreviated input IDs and nullable inventory observations",
+    },
     (1, 12): {
         "inventory_schema": "1.7.0",
-        "support": "native",
+        "support": "adapter",
         "note": (
             "honest evaluator provenance for Git worktrees and installed "
             "distributions; profiler Git dirty state remains unknown/not "
@@ -217,7 +224,11 @@ def parse_version(value: Any) -> tuple[int, int, int] | None:
     match = _VERSION_PATTERN.match(value.strip())
     if match is None:
         return None
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    try:
+        return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        # A numeric component may exceed the interpreter's integer limit.
+        return None
 
 
 def classify_artifact_schema(declared: Any) -> CompatibilityVerdict:
@@ -344,6 +355,8 @@ def classify_lifecycle(
         return RunLifecycle.CORRUPT
 
     status = run_status.get("status")
+    if not isinstance(status, str):
+        return RunLifecycle.CORRUPT
     if status in NONTERMINAL_RUN_STATUSES:
         return RunLifecycle.INTERRUPTED if interrupted_evidence else RunLifecycle.RUNNING
     if status not in TERMINAL_RUN_STATUSES:

@@ -36,12 +36,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
-REFERENCE_ROOT = Path(os.environ.get("ARCHLENS_DIFFVAL_REFS", ".metrolith-reference"))
-PYREF = REFERENCE_ROOT / "pyref/Scripts/python.exe"
-NODE = REFERENCE_ROOT / "node-v22.20.0-win-x64/node.exe"
+from validation.differential.reference import environment
+
+REFERENCE_ROOT = environment.DEFAULT_ROOT
+PYREF = REFERENCE_ROOT / environment.PYTHON_PATH
+NODE = REFERENCE_ROOT / environment.NODE_PATH
 NODE_MODULES = REFERENCE_ROOT / "nodepkgs/node_modules"
-GO = REFERENCE_ROOT / "go/bin/go.exe"
-JDK = Path(os.environ.get("METROLITH_REFERENCE_JDK", ".metrolith-reference/jdk/bin"))
+GO = REFERENCE_ROOT / environment.GO_PATH
+JDK = Path(os.environ.get("METROLITH_REFERENCE_JDK", REFERENCE_ROOT / "jdk/bin")).absolute()
+JAVAC = JDK / environment.executable_name("javac")
+JAVA = JDK / environment.executable_name("java")
 
 ADAPTERS = Path(__file__).resolve().parent
 PYTHON_ADAPTER = ADAPTERS / "python/reference_complexity.py"
@@ -198,17 +202,21 @@ def _digest_tree(root: Path) -> str:
     return _digest_bytes(*chunks)
 
 
-def _toolchain_fingerprint(command: Sequence[str]) -> str:
+def _toolchain_fingerprint(command: Sequence[str | Path]) -> str:
     """The toolchain's own version string, so an upgrade forces a rebuild."""
     completed = subprocess.run(
         [str(part) for part in command], capture_output=True, text=True,
         timeout=_BUILD_TIMEOUT_SECONDS,
+        env=dict(os.environ, GOTOOLCHAIN="local", GOPROXY="off") if command[0] == GO else None,
     )
     # javac writes its version to stdout on 17 and to stderr on older releases;
     # both are folded in rather than guessed at.
-    return " ".join(
-        f"{completed.stdout} {completed.stderr}".split()
-    ) or f"exit {completed.returncode}"
+    version = " ".join(f"{completed.stdout} {completed.stderr}".split())
+    if completed.returncode or not version:
+        raise AdapterUnavailable(
+            f"cannot identify {command[0]} (exit {completed.returncode}): {version[:300]}"
+        )
+    return version
 
 
 def _stale_reason(
@@ -270,7 +278,7 @@ def ensure_go_adapter(build_root: Path) -> BuildEvidence:
 
     workspace = Path(build_root) / "go_reference_complexity"
     workspace.mkdir(parents=True, exist_ok=True)
-    binary = workspace / "reference_complexity.exe"
+    binary = workspace / environment.executable_name("reference_complexity")
     stamp_path = workspace / BUILD_STAMP
 
     source_digest = _digest_sources([GO_ADAPTER])
@@ -296,6 +304,7 @@ def ensure_go_adapter(build_root: Path) -> BuildEvidence:
             **os.environ,
             "GOFLAGS": "-mod=mod",
             "GOPROXY": "off",
+            "GOTOOLCHAIN": "local",
             "GOCACHE": str(workspace / "gocache"),
             "GOPATH": str(workspace / "gopath"),
         },
@@ -313,7 +322,7 @@ def ensure_go_adapter(build_root: Path) -> BuildEvidence:
 
 def ensure_java_adapter(build_root: Path) -> BuildEvidence:
     """Compile the Java reference adapter, unless the exact build is already there."""
-    javac = JDK / "javac.exe"
+    javac = JAVAC
     if not javac.is_file():
         raise AdapterUnavailable(f"the pinned JDK is not provisioned at {JDK}")
 
@@ -403,7 +412,7 @@ def run_adapter(
     elif language == "Go":
         payload = _run([ensure_go_adapter(root).artifact, "--list", listing])
     elif language == "Java":
-        payload = _run([JDK / "java.exe", "-cp", ensure_java_adapter(root).artifact,
+        payload = _run([JAVA, "-cp", ensure_java_adapter(root).artifact,
                         "ReferenceComplexity", listing])
     elif language in {"JavaScript", "TypeScript"}:
         if not NODE.is_file():

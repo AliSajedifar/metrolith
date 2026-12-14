@@ -20,12 +20,13 @@ import zipfile
 
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
-from release_verify import ReleaseVerifier
+from release_verify import ReleaseVerifier, archive_digests, verification_environment
 
-VERSION = "4.0.1"
+VERSION = "4.1.0"
 FILENAMES = (f"metrolith-{VERSION}-py3-none-any.whl", f"metrolith-{VERSION}.tar.gz")
-BASELINE_RUNTIME = "7b85f929a470e05e7967832d5cec24fddaf2dc5594dccb99730fe08ec412eacf"
-BASELINE_PRODUCER = "sha256:7aa31368b01ad24c4523fe53b4afd232637a0006e631830293219b04e76ea92d"
+# Frozen only for the reviewed manual publishing path. Verify every new payload independently.
+BASELINE_RUNTIME = "18b2f3f9ac202b79cffbe7519dfbc6ffd3148ee0076271cf46f2efe2d77fbed5"
+BASELINE_PRODUCER = "sha256:4ba47dca32499d3d45b46644c90ac1dbd54bc2246c2cdb972b2a7837750a4d89"
 LOGO_URL = "https://raw.githubusercontent.com/AliSajedifar/metrolith/af49510a0d44dd14cb18e11ec86aaee0a3bfa57c/docs/assets/Logo.png"
 
 
@@ -49,7 +50,7 @@ def save(path, value):
 
 
 def run(args, cwd, logs, label):
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
+    env = dict(verification_environment(), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
                PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_INPUT="1")
     env.pop("PYTHONPATH", None)
     result = subprocess.run([str(a) for a in args], cwd=cwd, env=env,
@@ -72,6 +73,7 @@ def archive_checks(source, dist):
     import tomllib
     project = tomllib.loads((source / "pyproject.toml").read_text("utf-8"))["project"]
     readme = (source / "README.md").read_text("utf-8").strip()
+    require(project["version"] == VERSION, "source version differs from the release target")
     require(LOGO_URL in readme, "README must reference the committed public logo")
     require(sorted(p.name for p in dist.iterdir()) == sorted(FILENAMES), "unexpected candidate files")
 
@@ -105,29 +107,77 @@ def archive_checks(source, dist):
             expected = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
             require(digest == "sha256=" + expected and int(size) == len(data), f"RECORD: {name}")
         runtime = sorted((n, sha(z.read(n))) for n in names if ".dist-info/" not in n)
+        for name, digest in runtime:
+            require(sha((source / name).read_bytes()) == digest, f"wheel source mismatch: {name}")
         runtime_hash = sha(json.dumps(runtime, separators=(",", ":"), ensure_ascii=True).encode())
-        require(len(runtime) == 362 and runtime_hash == BASELINE_RUNTIME, "runtime differs from the reviewed 4.0.1 payload")
+        require(len(runtime) == 441 and runtime_hash == BASELINE_RUNTIME, "runtime differs from the reviewed 4.1.0 payload")
 
     with tarfile.open(dist / FILENAMES[1]) as t, tarfile.open(source.parent / "source.tar") as exported:
+        # Iterating in member order avoids decompressing the whole sdist twice.
+        files = {n.partition("/")[2]: digest for n, digest in archive_digests(t).items()}
         members = t.getmembers()
         require(len(members) == len({m.name for m in members}), "duplicate sdist members")
         for m in members:
             safe_name(m.name)
             require(m.isfile() or m.isdir(), "sdist special member")
             require(PurePosixPath(m.name).parts[0] == f"metrolith-{VERSION}", "sdist root")
-        files = {m.name.partition("/")[2]: t.extractfile(m).read() for m in members if m.isfile()}
-        original = {m.name: exported.extractfile(m).read() for m in exported.getmembers() if m.isfile()}
-        for name, data in original.items():
-            require(files.get(name) == data, f"sdist source mismatch: {name}")
+        original = archive_digests(exported)
+        for name, digest in original.items():
+            require(files.get(name) == digest, f"sdist source mismatch: {name}")
         extras = set(files) - set(original)
         require(all(n.startswith("metrolith.egg-info/") or n in ("PKG-INFO", "setup.cfg") for n in extras), "sdist extras")
-        metadata(files["PKG-INFO"])
+        with t.extractfile(f"metrolith-{VERSION}/PKG-INFO") as description:
+            metadata(description.read())
         for name in ("Logo.png", "Logo_Typography.png", "metrolith-wordmark-dark.png"):
-            require(files[f"docs/assets/{name}"] == (source / "docs/assets" / name).read_bytes(), "sdist logo")
+            require(files[f"docs/assets/{name}"] == sha((source / "docs/assets" / name).read_bytes()), "sdist logo")
     return {"safe_members_metadata_record_license_readme_assets": "passed",
             "source_files": len(original), "sdist_files": len(files), "wheel_files": len(names),
             "runtime_members": len(runtime), "runtime_sha256": runtime_hash,
             "runtime_equals_reviewed_release": True}
+
+
+def check_release_surface(source, logs, *extra_tests):
+    """Run the same documentation and publishing checks in smoke and preparation jobs."""
+    tests = (
+        "tests/test_release_documentation.py",
+        "tests/test_pypi_preparation.py",
+        "tests/test_pypi_patch_release.py",
+        "tests/test_metrolith_brand_migration.py::test_readme_primary_surface_is_metrolith_only",
+        "tests/test_product_foundations.py::test_readme_above_fold_is_local_and_does_not_claim_deferred_products",
+        "tests/test_phase_b_public.py::PublicDistributionTests::test_readme_links_resolve_without_private_archive_targets",
+        "tests/test_final_release_hardening.py::FinalCliSurfaceTests::test_readme_links_to_reference_covering_the_audited_commands",
+        "tests/test_final_release_hardening.py::FinalCliSurfaceTests::test_public_reproducibility_claims_keep_the_three_boundaries",
+    )
+    run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests, *extra_tests],
+        source, logs, "focused-regressions")
+
+
+def research_smoke(python, output, logs, version):
+    """Measure a seven-commit local fixture and reopen all four studies outside the checkout."""
+    work = output / "research"
+    work.mkdir()
+    run([python, "-I", "-m", "examples.lineage_demo", "shop-study"], work, logs, "research-demo")
+    shop = "shop-study/shop"
+    cases = {
+        "evolution": [shop, "--base", "HEAD~2", "--head", "HEAD", "--history", "--all-files"],
+        "sensitivity": ["--from-json", "evolution.json", "--metrics", "cc,cognitive", "--top-k", "1,3"],
+        "backtest": [shop, "--lookback", "2", "--horizon", "2", "--budgets", "1,3,50%"],
+        "lineage": [shop, "--base", "HEAD~6", "--events", "shop-study/events.json",
+                    "--horizon", "2", "--budgets", "1,3,50%"],
+    }
+    for command, args in cases.items():
+        cli = [python, "-I", "-m", "pipeline", command]
+        evidence = f"{command}.json"
+        page = f"{command}.html"
+        run([*cli, *args, "--format", "json", "--output", evidence], work, logs, command)
+        study = json.loads((work / evidence).read_bytes())
+        require(study["format"] == f"metrolith-{command}" and study["program_version"] == version,
+                f"{command} study identity")
+        run([*cli, "--from-json", evidence, "--format", "html", "--output", page],
+            work, logs, f"{command}-replay")
+        html = (work / page).read_text(encoding="utf-8").lower()
+        require(all(tag in html for tag in ("<style", "<script", "</html>")),
+                f"{command} embedded report assets")
 
 
 def prepare(repository, output, validation_python, source_sha):
@@ -151,18 +201,18 @@ def prepare(repository, output, validation_python, source_sha):
     verifier.build_distributions(output, commit_timestamp=stamp, version=VERSION)
     source, dist = output / "source", output / "dist"
     checks = archive_checks(source, dist)
-    run([validation_python, "-m", "twine", "check", "--strict", *(dist / n for n in FILENAMES)], output, logs, "strict-twine")
+    run([validation_python, "-I", "-m", "twine", "check", "--strict", *(dist / n for n in FILENAMES)], output, logs, "strict-twine")
     # Render CommonMark with tables, then apply the same HTML sanitizer used by
     # readme-renderer. The frozen validation lock has no optional cmarkgfm extra.
     render = "from pathlib import Path; from markdown_it import MarkdownIt; from readme_renderer.clean import clean; import sys; html=clean(MarkdownIt('commonmark', {'html':True}).enable('table').render(Path(sys.argv[1]).read_text(encoding='utf-8'))); assert html and 'Logo.png' in html; Path(sys.argv[2]).write_text(html, encoding='utf-8')"
-    run([validation_python, "-c", render, source / "README.md", logs / "readme-pypi-compatible.html"], output, logs, "readme-render")
-    run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-         "tests/test_release_documentation.py", "tests/test_pypi_preparation.py",
-         "tests/test_pypi_patch_release.py", "tests/test_duplication_python_preparation.py"], source, logs, "focused-regressions")
+    run([validation_python, "-I", "-c", render, source / "README.md", logs / "readme-pypi-compatible.html"], output, logs, "readme-render")
+    check_release_surface(source, logs, "tests/test_duplication_python_preparation.py")
 
     runtime = output / "installed-wheel"
     run([sys.executable, "-m", "venv", runtime], output, logs, "create-runtime")
     python = runtime / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    run([python, "-m", "pip", "install", "--require-hashes", "-r",
+         source / "requirements/install-tooling.lock"], output, logs, "install-tooling")
     run([python, "-m", "pip", "install", "--require-hashes", "-r", source / "requirements/action-runtime.lock"], output, logs, "install-locked-runtime")
     run([python, "-m", "pip", "install", "--no-deps", dist / FILENAMES[0]], output, logs, "install-candidate-wheel")
     verify_install = "import importlib.metadata as m, pathlib, sys, zipfile, pipeline; assert pathlib.Path(pipeline.__file__).is_relative_to(pathlib.Path(sys.prefix)); d=m.distribution('metrolith'); z=zipfile.ZipFile(sys.argv[1]); assert all(pathlib.Path(d.locate_file(n)).read_bytes()==z.read(n) for n in z.namelist() if not n.endswith('/RECORD'))"
@@ -183,7 +233,8 @@ def prepare(repository, output, validation_python, source_sha):
     require(producer == {"program_name": "Metrolith", "program_version": VERSION,
                          "evaluator_source_identity": BASELINE_PRODUCER,
                          "metric_contract_version": "3.0.0", "complexity_contract_version": "2.0.0"}, "ProducerIdentity changed")
-    checks.update({"strict_twine": "passed", "focused_regressions": "passed",
+    research_smoke(python, output, logs, VERSION)
+    checks.update({"research_smoke": "passed", "strict_twine": "passed", "focused_regressions": "passed",
                    "installed_wheel_smoke": "passed", "producer_identity": producer,
                    "full_engine_suite": "NOT RUN", "upload": "NOT PERFORMED"})
     save(logs / "checks.json", checks)
@@ -195,7 +246,7 @@ def prepare(repository, output, validation_python, source_sha):
                 "artifacts": artifacts, "checks": checks,
                 "lock_sha256": {p.name: sha(p.read_bytes()) for p in (source / "requirements").glob("*.lock")}}
     save(output / "candidate-manifest.json", manifest)
-    (output / "SHA256SUMS").write_text("".join(f"{a['sha256']}  dist/{a['filename']}\n" for a in artifacts), encoding="ascii")
+    (output / "SHA256SUMS").write_text("".join(f"{a['sha256']}  dist/{a['filename']}\n" for a in artifacts), encoding="ascii", newline="\n")
     require(not run(["git", "status", "--porcelain"], repository, logs, "source-clean-after").strip(), "source changed")
     print(json.dumps(manifest, indent=2), flush=True)
 

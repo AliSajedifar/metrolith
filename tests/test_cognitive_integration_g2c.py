@@ -17,9 +17,7 @@ deltas. The compatibility matrix below is the whole point of the phase.
 
 from __future__ import annotations
 
-import json
 import unittest
-from pathlib import Path
 
 from modules import complexity_view
 
@@ -265,16 +263,6 @@ class DiffCompatibilityMatrixTests(unittest.TestCase):
         self.assertIn("different Complexity Contracts", verdict["not_evaluable_reason"])
         self.assertFalse(verdict["blocks_diff"])
 
-    def test_a_genuine_zero_callable_scope_stays_evaluable(self):
-        """Measured, and nothing found. Evaluable — and not the same as failed."""
-        verdict = self._verdict(
-            self._Side("from", _repository()), self._Side("to", _repository())
-        )
-        self.assertTrue(verdict["evaluable"])
-        from modules.revision_diff import _cognitive_by_language
-
-        self.assertEqual(_cognitive_by_language([]), {})
-
     def test_the_verdict_never_blocks_in_any_combination(self):
         combinations = (
             (_repository(), _repository()),
@@ -295,38 +283,64 @@ class DiffCompatibilityMatrixTests(unittest.TestCase):
 class DiffIsolationTests(unittest.TestCase):
     """Cognitive must not be reachable from the benchmark or structural paths."""
 
-    def test_cognitive_is_not_in_the_benchmark_dimensions(self):
+    def test_benchmark_and_structural_dimensions_exclude_cognitive_values(self):
         from modules import revision_diff
 
-        self.assertNotIn("cognitive_complexity_total", revision_diff.AGGREGATE_DIMENSIONS)
-        for dimension in revision_diff.AGGREGATE_DIMENSIONS:
+        for dimension in (*revision_diff.AGGREGATE_DIMENSIONS,
+                          *revision_diff.COMPLEXITY_AGGREGATE_DIMENSIONS):
             self.assertNotIn("cognitive", dimension)
 
-    def test_cognitive_is_not_in_the_structural_complexity_dimensions(self):
+    def test_direct_diff_aggregates_by_path_even_when_row_ids_move(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
         from modules import revision_diff
 
-        for dimension in revision_diff.COMPLEXITY_AGGREGATE_DIMENSIONS:
-            self.assertNotIn("cognitive", dimension)
+        def side(label, paths):
+            records = [
+                dict(row, subject_key="chosen", relative_path=path, callable_row_id=str(index))
+                for index, (row, path) in enumerate(zip(_rows(1, 4), paths, strict=True))
+            ]
+            records.append(dict(records[0], subject_key="other", cognitive_complexity=99))
+            view = SimpleNamespace(
+                has_callable_artifact=True, stream_callables=Mock(return_value=iter(records)),
+            )
+            return revision_diff.ResolvedSide(
+                revision_diff.SideSpec(label, "existing_run"), Path("."), view, {}, "chosen"
+            )
 
-    def test_no_callable_level_matching_exists(self):
-        """Direct Diff joins files, never callables."""
-        from modules import revision_diff
+        left = side("from", ["a.go", "b.go"])
+        right = side("to", ["b.go", "a.go"])
+        verdict = {"evaluable": True}
+        self.assertEqual(revision_diff.build_cognitive_aggregate_deltas(left, right, verdict), [])
+        self.assertEqual(revision_diff.build_cognitive_language_deltas(left, right, verdict), [])
+        files = revision_diff.build_cognitive_file_deltas(left, right, verdict)
+        totals = {
+            row["relative_path"]: row["delta"] for row in files["deltas"]
+            if row["dimension"] == "cognitive_complexity_total"
+        }
+        self.assertEqual(totals, {"a.go": 3, "b.go": -3})
+        left.view.stream_callables.assert_called_once_with()
+        right.view.stream_callables.assert_called_once_with()
 
-        source = Path(revision_diff.__file__).read_text(encoding="utf-8")
-        marker = source[source.index("def build_cognitive_file_deltas"):]
-        marker = marker[: marker.index("\ndef ", 10)]
-        # The docstring names `callable_row_id` precisely to say the function
-        # does not pair on it. Scanning the CODE keeps the explanation legal.
-        body = marker.split('"""')[2]
-        self.assertNotIn("callable_row_id", body)
-        self.assertIn("relative_path", body)
+        # A present, measured ledger with zero rows remains evaluable.
+        empty = side("from", ["a.go", "b.go"])
+        empty.view.stream_callables.return_value = iter(())
+        self.assertEqual(revision_diff.build_cognitive_language_deltas(empty, empty, verdict), [])
+        self.assertTrue(revision_diff.build_cognitive_file_deltas(empty, empty, verdict)["evaluable"])
+        absent = side("to", ["a.go", "b.go"])
+        absent.view.has_callable_artifact = False
+        self.assertFalse(revision_diff.build_cognitive_file_deltas(empty, absent, verdict)["evaluable"])
+        absent.view.stream_callables.assert_not_called()
 
 
 class ExplainAndReportSurfaceTests(unittest.TestCase):
-    def test_explain_output_version_moved_for_the_new_fields(self):
-        from modules.cli.explain_command import EXPLANATION_FORMAT_VERSION
+    def test_explanation_keeps_the_cognitive_fields_on_each_entry(self):
+        from validation.artifact_io.schema_store import load_schema
 
-        self.assertEqual(EXPLANATION_FORMAT_VERSION, "1.3.0")
+        entry = load_schema("explain_output")["properties"]["groups"]["items"]["properties"]["entries"]["items"]
+        self.assertTrue({"cognitive_state", "cognitive_metric_name"} <= set(entry["required"]))
 
     def test_revision_diff_version_moved_for_the_new_fields(self):
         from modules.revision_diff import REVISION_DIFF_FORMAT_VERSION
@@ -347,25 +361,34 @@ class ExplainAndReportSurfaceTests(unittest.TestCase):
         self.assertEqual(defaults["cognitive_state"], "absent")
 
     def test_cognitive_is_a_separate_evaluable_dimension_from_complexity(self):
-        """A 1.9 run is structurally evaluable and cognitively absent."""
-        source = Path(
-            __import__("modules.diagnostics", fromlist=["x"]).__file__
-        ).read_text(encoding="utf-8")
-        self.assertIn('"cognitive_complexity": (', source)
-        self.assertIn("cognitive_state=complexity_view.cognitive_state_of", source)
+        from modules.diagnostics import project_repository
 
-    def test_the_ranking_field_set_includes_cognitive(self):
-        fields = dict(complexity_view.RANKING_FIELDS)
-        self.assertIn("cognitive_complexity", fields)
+        for state in ("absent", "failed", "measured"):
+            with self.subTest(state=state):
+                block = {"status": "complete"}
+                if state != "absent":
+                    block["cognitive_measurement_state"] = state
+                diagnostic = project_repository(
+                    {"subject_key": "test", "metrics": {"complexity": block}},
+                    has_inventory=True, has_contribution_ledger=True,
+                )
+                self.assertEqual(diagnostic.cognitive_state, state)
+                self.assertTrue(diagnostic.evaluable_dimensions["complexity"])
+                self.assertEqual(diagnostic.evaluable_dimensions["cognitive_complexity"], state == "measured")
 
-    def test_a_row_without_a_cognitive_value_is_not_ranked(self):
-        ranked = complexity_view.rank_callables(
-            [{"cognitive_complexity": None, "relative_path": "a"},
-             {"cognitive_complexity": 4, "relative_path": "b"}],
-            "cognitive_complexity",
-        )
-        self.assertEqual(len(ranked), 1)
-        self.assertEqual(ranked[0]["relative_path"], "b")
+    def test_cognitive_ranking_excludes_missing_values_and_retains_stable_ties(self):
+        field = "cognitive_complexity"
+        self.assertIn(field, dict(complexity_view.RANKING_FIELDS))
+        rows = [
+            {field: value, "relative_path": path, "id": index}
+            for index, (value, path) in enumerate((
+                (None, "a"), (4, "b"), (3, "a"), (4, "a"), (4, "b"), (0, "0"),
+            ))
+        ]
+        for limit in (0, 1, 2, 4, 10):
+            with self.subTest(limit=limit):
+                ranked = complexity_view.rank_callables(iter(rows), field, limit=limit)
+                self.assertEqual([r["id"] for r in ranked], [3, 1, 4, 2, 5][:limit])
 
 
 

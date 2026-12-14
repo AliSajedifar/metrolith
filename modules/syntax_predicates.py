@@ -64,15 +64,20 @@ def python_is_overload(node: "ast.FunctionDef | ast.AsyncFunctionDef") -> bool:
 # -- tree walking -----------------------------------------------------------
 
 def _iter_nodes(node: Any) -> Iterable[Any]:
-    yield node
-    for child in node.named_children:
-        yield from _iter_nodes(child)
+    """Pre-order traversal without a Python call frame for every ancestor."""
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        yield current
+        pending.extend(reversed(current.named_children))
 
 
 def _iter_all_nodes(node: Any) -> Iterable[Any]:
-    yield node
-    for child in node.children:
-        yield from _iter_all_nodes(child)
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        yield current
+        pending.extend(reversed(current.children))
 
 
 def _node_text(node: Any, source: bytes) -> str:
@@ -108,6 +113,8 @@ def _reliable_declaration(node: Any, *required_fields: str) -> bool:
             value = node.child_by_field_name("parameter")
         if value is None or _node_is_malformed(value) or _malformed_ancestor(value):
             return False
+        if getattr(value, "has_error", True) is False:
+            continue
         if any(getattr(child, "is_missing", False) for child in _iter_all_nodes(value)):
             return False
         if field == "parameters" and _contains_malformed(value):
@@ -116,6 +123,8 @@ def _reliable_declaration(node: Any, *required_fields: str) -> bool:
 
 
 def _contains_malformed(node: Any) -> bool:
+    if getattr(node, "has_error", True) is False:
+        return _node_is_malformed(node)
     return any(_node_is_malformed(child) for child in _iter_all_nodes(node))
 
 

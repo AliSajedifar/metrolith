@@ -11,7 +11,6 @@ from validation.artifact_io.contracts import contract_for
 from validation.artifact_io.errors import ArtifactStructureError, StructuralErrorCode
 from validation.artifact_io.reader import (
     EAGER_TABLES,
-    ImmutableRunView,
     StrictArtifactReader,
     open_run,
 )
@@ -80,6 +79,13 @@ class RunViewBasicsTests(RequiresRun):
 
 
 class LazyLoadingTests(RequiresRun):
+    VERSION = "1.5.0"
+
+    def test_finalized_lifecycle_does_not_decode_optional_repository_files(self):
+        view = open_run(self.run)
+        self.assertTrue(view.finalized)
+        self.assertFalse(any(k.startswith("repositories/") for k in view.reader._documents))
+
     def test_catalog_is_not_eagerly_loaded(self):
         # catalog.csv is one row per source file; treating it as small would
         # make opening a cohort run unaffordable (plan section 8.4).
@@ -158,6 +164,8 @@ class LatestRunPointerTests(RequiresRun):
 
 
 class CorruptAndUnsupportedTests(RequiresRun):
+    VERSION = "1.5.0"
+
     def _rewrite_manifest(self, run, **changes):
         path = run / "run_manifest.json"
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -174,10 +182,30 @@ class CorruptAndUnsupportedTests(RequiresRun):
         self.assertEqual(view.lifecycle, RunLifecycle.UNDECLARED_VERSION)
         self.assertFalse(view.compatibility.readable)
 
-    def test_unparseable_version_yields_corrupt(self):
+    def test_invalid_headers_and_result_shapes_are_readable_diagnostics(self):
         run = self.copy_run()
-        self._rewrite_manifest(run, artifact_schema_version="not-a-version")
-        self.assertEqual(open_run(run).lifecycle, RunLifecycle.CORRUPT)
+        for filename, field, value, expected in (
+            ("run_manifest.json", "artifact_schema_version", "not-a-version", RunLifecycle.CORRUPT),
+            ("run_manifest.json", "artifact_schema_version", [], RunLifecycle.CORRUPT),
+            ("run_status.json", "status", {}, RunLifecycle.CORRUPT),
+            ("run_status.json", "status", None, RunLifecycle.CORRUPT),
+            ("run_status.json", "run_id", [], RunLifecycle.FINALIZED_INVALID),
+            ("analysis.json", "by_language", 42, RunLifecycle.FINALIZED_INVALID),
+            ("analysis.json", "parser_diagnostics", ["bad row"], RunLifecycle.FINALIZED_INVALID),
+        ):
+            with self.subTest(file=filename, field=field, value=value):
+                path = run / filename
+                original = path.read_bytes()
+                data = json.loads(original)
+                target = data[0]["metrics"] if filename == "analysis.json" else data
+                target[field] = value
+                path.write_text(json.dumps(data), encoding="utf-8")
+                view = open_run(run)
+                self.assertEqual(view.lifecycle, expected)
+                self.assertTrue(view.structural_errors or not view.compatibility.readable)
+                if filename == "analysis.json":
+                    self.assertFalse(view.repositories)
+                path.write_bytes(original)
 
     def test_future_version_yields_unsupported(self):
         run = self.copy_run()
@@ -186,7 +214,7 @@ class CorruptAndUnsupportedTests(RequiresRun):
         self.assertEqual(view.lifecycle, RunLifecycle.UNSUPPORTED_VERSION)
         self.assertIn("newer than the native", view.compatibility.reason)
 
-    def test_running_status_forbids_a_finalized_verdict(self):
+    def test_running_run_is_nonterminal_and_selects_the_checkpoint_variant(self):
         run = self.copy_run()
         path = run / "run_status.json"
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -195,14 +223,6 @@ class CorruptAndUnsupportedTests(RequiresRun):
         view = open_run(run)
         self.assertEqual(view.lifecycle, RunLifecycle.RUNNING)
         self.assertFalse(view.finalized)
-
-    def test_running_run_selects_the_checkpoint_variant(self):
-        run = self.copy_run()
-        path = run / "run_status.json"
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        payload["status"] = "running"
-        path.write_text(json.dumps(payload), encoding="utf-8")
-        view = open_run(run)
         for relative in view.repository_documents:
             with self.subTest(document=relative):
                 self.assertEqual(
@@ -212,6 +232,8 @@ class CorruptAndUnsupportedTests(RequiresRun):
 
 
 class ProjectionDisagreementTests(RequiresRun):
+    VERSION = "1.5.0"
+
     def test_tampered_repository_document_surfaces_as_non_reconciling(self):
         run = self.copy_run()
         target = sorted((run / "repositories").glob("*.json"))[0]

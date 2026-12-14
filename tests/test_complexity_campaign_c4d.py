@@ -22,7 +22,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from validation.differential.reference import complexity_drivers as drivers
+from validation.differential.reference import complexity_drivers as drivers, environment
 from validation.differential.reference.complexity_drivers import (
     BUILD_STAMP,
     EXTERNAL_CC_TOOL,
@@ -33,10 +33,16 @@ from validation.differential.reference.complexity_drivers import (
 )
 
 GO = drivers.GO
-JAVAC = drivers.JDK / "javac.exe"
+JAVAC = drivers.JAVAC
 PYREF = drivers.PYREF
 NODE = drivers.NODE
-ESLINT = drivers.NODE_MODULES / "eslint"
+requires_eslint = unittest.skipUnless(
+    NODE.is_file() and all(
+        (drivers.NODE_MODULES / package).is_dir()
+        for package in ("eslint", "@typescript-eslint/parser", "typescript")
+    ),
+    "ESLint and the TypeScript parser are not provisioned",
+)
 
 CORPUS = Path(__file__).resolve().parent.parent / (
     "validation/differential/corpus/complexity"
@@ -45,6 +51,20 @@ CORPUS = Path(__file__).resolve().parent.parent / (
 
 class BuildFreshnessRuleTests(unittest.TestCase):
     """The freshness decision itself, with no toolchain required."""
+
+    def test_failed_or_empty_toolchain_probe_cannot_reuse_a_build(self):
+        import subprocess
+        from unittest.mock import patch
+
+        for status, output in [(1, "go version go1.23.12"), (0, "")]:
+            with self.subTest(status=status), patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [GO, "version"], status, stdout=output, stderr="",
+                ),
+            ) as probe:
+                with self.assertRaises(drivers.AdapterUnavailable):
+                    drivers._toolchain_fingerprint([GO, "version"])
+                self.assertEqual(probe.call_args.kwargs["env"]["GOTOOLCHAIN"], "local")
 
     def test_a_missing_artifact_is_never_fresh(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -181,6 +201,11 @@ class JavaBuildDurabilityTests(unittest.TestCase):
 class LizardExternalReferenceTests(unittest.TestCase):
     """Lizard is a second opinion on cyclomatic complexity, never ground truth."""
 
+    @classmethod
+    def setUpClass(cls):
+        if not environment.python_package_available("lizard"):
+            raise unittest.SkipTest("Lizard is not installed in the reference interpreter")
+
     def _observe(self, language: str, relative: str):
         with tempfile.TemporaryDirectory() as directory:
             scope = resolve_scope(language, CORPUS / relative.split("/")[0],
@@ -215,9 +240,6 @@ class LizardExternalReferenceTests(unittest.TestCase):
         self.assertEqual(len(observation.records), 1)
 
 
-@unittest.skipUnless(
-    NODE.is_file() and ESLINT.is_dir(), "ESLint reference not provisioned"
-)
 class EslintExternalReferenceTests(unittest.TestCase):
     """ESLint substitutes for Lizard on TypeScript, and only there."""
 
@@ -226,6 +248,7 @@ class EslintExternalReferenceTests(unittest.TestCase):
         for language in ("Go", "Java", "JavaScript", "Python"):
             self.assertEqual(EXTERNAL_CC_TOOL[language], "lizard")
 
+    @requires_eslint
     def test_the_typescript_corpus_reports_every_function(self):
         with tempfile.TemporaryDirectory() as directory:
             scope = resolve_scope(
@@ -240,6 +263,7 @@ class EslintExternalReferenceTests(unittest.TestCase):
         for record in observation.records:
             self.assertIsInstance(record["cyclomatic_complexity"], int)
 
+    @requires_eslint
     def test_a_file_eslint_cannot_parse_is_refused_rather_than_read_as_zero(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -253,6 +277,7 @@ class EslintExternalReferenceTests(unittest.TestCase):
         self.assertEqual(len(observation.unreadable_files), 1)
         self.assertIn("parse error", observation.unreadable_files[0]["reason"])
 
+    @requires_eslint
     def test_a_file_outside_the_process_directory_is_still_linted(self):
         """A flat config matches `files` against ESLint's base directory.
 

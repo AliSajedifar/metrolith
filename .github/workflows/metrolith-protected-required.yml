@@ -144,7 +144,7 @@ jobs:
       METROLITH_GATE_ROOT: ${{ github.workspace }}/.metrolith-protected/gate
     steps:
       - name: Checkout protected evaluator at the configured full SHA
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ env.METROLITH_EXPECTED_EVALUATOR_REPOSITORY }}
           ref: ${{ env.METROLITH_EXPECTED_EVALUATOR_REVISION }}
@@ -153,7 +153,7 @@ jobs:
           fetch-depth: 1
 
       - name: Checkout owner custody material at the configured full SHA
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ env.METROLITH_CUSTODY_REPOSITORY }}
           ref: ${{ env.METROLITH_CUSTODY_REVISION }}
@@ -162,7 +162,7 @@ jobs:
           fetch-depth: 1
 
       - name: Checkout candidate source as data only
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ${{ env.METROLITH_CANDIDATE_REPOSITORY }}
           ref: ${{ env.METROLITH_CANDIDATE_REVISION }}

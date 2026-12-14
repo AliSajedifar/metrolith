@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 from typing import Any, Iterable, Mapping, Sequence
 
+from modules import report_composition as _report_composition
 from modules.admission import (
     ADMISSION_MEANINGS,
     ADMITTED,
@@ -56,8 +57,6 @@ from modules.standalone_contracts import (
     CHANGED_CODE_FORMAT,
     DUPLICATION_FORMAT,
     HOTSPOT_FORMAT,
-    compatibility_status,
-    resolve_validator,
 )
 
 #: This document's own identity. Versioned independently of every measurement
@@ -107,8 +106,16 @@ class DossierError(ValueError):
     """The dossier could not be composed from the inputs supplied."""
 
 
-def _text(value: Any) -> str | None:
-    return None if value is None else str(value)
+# Preserve Dossier 1.0 names while sharing admission and scope checks with Report View.
+_text = _report_composition.text
+_analyzed_scopes = _report_composition.analyzed_scopes
+_matches_scope = _report_composition.matches_scope
+_duplication_provenance = _report_composition.duplication_provenance
+_changed_provenance = _report_composition.changed_provenance
+_run_id_provenance = _report_composition.run_id_provenance
+_hotspot_provenance = _report_composition.hotspot_provenance
+_check_provenance = _report_composition.check_provenance
+admit_supplement = _report_composition.admit_supplement
 
 
 def _run_identity(view) -> dict[str, Any]:
@@ -135,202 +142,6 @@ def _run_identity(view) -> dict[str, Any]:
             getattr(view.compatibility.state, "value", None)
         ),
     }
-
-
-def _analyzed_scopes(results: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Every (subject, revision, scope) this run measured, for provenance checks.
-
-    `subject_key_of` is handed the reader's `mappingproxy` directly. It reads any
-    Mapping, so the `dict(...)` copies at older call sites are not repeated here.
-    """
-    from modules.subject import subject_key_of
-
-    scopes: list[dict[str, Any]] = []
-    for result in results:
-        acquisition = result.get("acquisition") or {}
-        scopes.append({
-            "subject_key": _text(subject_key_of(result)),
-            "repository_url": _text(result.get("repository_url")),
-            "analyzed_commit_sha": _text(acquisition.get("analyzed_commit_sha")),
-            "analysis_scope_hash": _text(result.get("analysis_scope_hash")),
-        })
-    return scopes
-
-
-def _matches_scope(
-    scopes: Sequence[Mapping[str, Any]],
-    *,
-    commit_sha: str | None,
-    scope_hash: str | None,
-) -> tuple[bool, dict[str, Any]]:
-    """Does a supplement's revision correspond to something this run measured?
-
-    The commit SHA must match. The scope hash must match too WHEN BOTH SIDES
-    HAVE ONE — a document that records no scope hash is not thereby declared
-    mismatched, but neither is it declared matched on the strength of a SHA
-    alone without saying so.
-    """
-    evidence = {
-        "document_analyzed_commit_sha": commit_sha,
-        "document_analysis_scope_hash": scope_hash,
-        "run_analyzed_scopes": list(scopes),
-    }
-    if commit_sha is None:
-        return False, {**evidence, "reason": "document records no analyzed commit"}
-    for scope in scopes:
-        if scope["analyzed_commit_sha"] != commit_sha:
-            continue
-        if (
-            scope_hash is not None
-            and scope["analysis_scope_hash"] is not None
-            and scope_hash != scope["analysis_scope_hash"]
-        ):
-            return False, {
-                **evidence,
-                "reason": (
-                    "the analyzed commit matches but the analysis scope hash "
-                    "does not; the two analyses did not look at the same files"
-                ),
-            }
-        return True, {
-            **evidence,
-            "matched_subject_key": scope["subject_key"],
-            "scope_hash_compared": (
-                scope_hash is not None and scope["analysis_scope_hash"] is not None
-            ),
-        }
-    return False, {
-        **evidence,
-        "reason": "no repository in this run was analyzed at that commit",
-    }
-
-
-def _duplication_provenance(document, scopes):
-    source = document.get("source") or {}
-    return _matches_scope(
-        scopes,
-        commit_sha=_text(source.get("resolved_revision")),
-        scope_hash=_text(source.get("analysis_scope_hash")),
-    )
-
-
-def _changed_provenance(document, scopes):
-    head = document.get("head") or {}
-    matched, evidence = _matches_scope(
-        scopes,
-        commit_sha=_text(head.get("analyzed_commit_sha")),
-        scope_hash=_text(head.get("analysis_scope_hash")),
-    )
-    return matched, {
-        **evidence,
-        "base_analyzed_commit_sha": _text(
-            (document.get("base") or {}).get("analyzed_commit_sha")
-        ),
-        "note": (
-            "Only the HEAD side is checked against this run. The base side is a "
-            "different revision by construction and is never expected to match."
-        ),
-    }
-
-
-def _run_id_provenance(document_run_id: str | None, run_id: str | None):
-    evidence = {"document_run_id": document_run_id, "run_id": run_id}
-    if document_run_id is None or run_id is None:
-        return False, {
-            **evidence,
-            "reason": "one side records no run id, so identity cannot be established",
-        }
-    if document_run_id != run_id:
-        return False, {**evidence, "reason": "the document was produced from a different run"}
-    return True, evidence
-
-
-def _hotspot_provenance(document, run_id):
-    return _run_id_provenance(
-        _text((document.get("source_run") or {}).get("run_id")), run_id
-    )
-
-
-def _check_provenance(document, run_id):
-    return _run_id_provenance(
-        _text((document.get("run") or {}).get("run_id")), run_id
-    )
-
-
-def admit_supplement(
-    document: Mapping[str, Any] | None,
-    *,
-    kind: str,
-    expected_format: str | None,
-    provenance_check,
-    read_error: str | None = None,
-) -> dict[str, Any]:
-    """Run both admission gates and report the outcome without the numbers.
-
-    Order matters and is fixed: identity, then the document's own validator,
-    then provenance. Checking provenance first would mean reading fields out of
-    a document nothing has yet accepted as well-formed.
-    """
-    record: dict[str, Any] = {
-        "kind": kind,
-        "expected_format": expected_format,
-        "provenance_rule": PROVENANCE_RULES.get(expected_format or "", None),
-    }
-    if read_error is not None:
-        return {**record, "admission": UNREADABLE, "detail": read_error}
-    if document is None:
-        return {**record, "admission": NOT_SUPPLIED, "detail": None}
-
-    format_name = document.get("format") or expected_format
-    format_version = document.get("format_version")
-    record["document_format"] = _text(format_name)
-    record["document_format_version"] = _text(format_version)
-
-    # The check result is versioned by its own field rather than by the
-    # standalone registry, because `metrolith check` is not a standalone
-    # analysis: it evaluates a policy against a run it does not own.
-    if expected_format == "archlens-check-result":
-        version = _text(document.get("check_result_format_version"))
-        record["document_format"] = "archlens-check-result"
-        record["document_format_version"] = version
-        if version is None:
-            return {
-                **record,
-                "admission": CONTRACT_INCOMPATIBLE,
-                "detail": "no check_result_format_version recorded",
-            }
-    else:
-        if format_name != expected_format:
-            return {
-                **record,
-                "admission": CONTRACT_INCOMPATIBLE,
-                "detail": (
-                    f"expected format {expected_format!r}, "
-                    f"document declares {_text(format_name)!r}"
-                ),
-            }
-        status = compatibility_status(format_name, format_version)
-        record["contract_compatibility"] = status
-        if status != "compatible":
-            return {
-                **record,
-                "admission": CONTRACT_INCOMPATIBLE,
-                "detail": f"standalone contract status: {status}",
-            }
-        try:
-            resolve_validator(format_name, format_version)(document)
-        except Exception as error:  # noqa: BLE001 - reported, never raised onward
-            return {
-                **record,
-                "admission": VALIDATOR_REJECTED,
-                "detail": f"{type(error).__name__}: {error}",
-            }
-
-    matched, evidence = provenance_check(document)
-    record["provenance_evidence"] = evidence
-    if not matched:
-        return {**record, "admission": PROVENANCE_MISMATCH, "detail": evidence.get("reason")}
-    return {**record, "admission": ADMITTED, "detail": None}
 
 
 def _duplication_summary(document: Mapping[str, Any]) -> dict[str, Any]:
@@ -453,24 +264,6 @@ _SUMMARIZERS = {
     "policy": _policy_summary,
 }
 
-# Dossier 1.0 keeps its public/private callable names for compatibility, but
-# all active admission and subject-binding decisions are delegated to the
-# neutral service shared with Report View.  The assignments are intentionally
-# below the historical helper definitions: callers that imported these names
-# continue to receive the same functions and records while there is only one
-# active decision boundary.
-from modules import report_composition as _report_composition
-
-_text = _report_composition.text
-_analyzed_scopes = _report_composition.analyzed_scopes
-_matches_scope = _report_composition.matches_scope
-_duplication_provenance = _report_composition.duplication_provenance
-_changed_provenance = _report_composition.changed_provenance
-_run_id_provenance = _report_composition.run_id_provenance
-_hotspot_provenance = _report_composition.hotspot_provenance
-_check_provenance = _report_composition.check_provenance
-admit_supplement = _report_composition.admit_supplement
-
 
 def _repository_sections(
     view, results: Sequence[Mapping[str, Any]]
@@ -479,17 +272,16 @@ def _repository_sections(
     from modules import complexity_distribution, complexity_view, source_composition
     from modules.subject import subject_key_of
 
-    rows_by_subject: dict[str, list[Mapping[str, Any]]] = {}
-    if view.has_callable_artifact:
-        for row in view.stream_callables():
-            rows_by_subject.setdefault(str(row.get("subject_key") or ""), []).append(row)
+    rows_by_subject = complexity_distribution.summarize_by_subject(
+        view.stream_callables() if view.has_callable_artifact else ()
+    )
 
     sections: list[dict[str, Any]] = []
     for result in sorted(
         results, key=lambda item: subject_key_of(item).casefold()
     ):
         key = subject_key_of(result)
-        rows = rows_by_subject.get(key, [])
+        summary = rows_by_subject[key]
         aggregate = (result.get("metrics") or {}).get("aggregate") or {}
         sections.append({
             "subject_key": _text(key),
@@ -510,8 +302,8 @@ def _repository_sections(
                 view.manifest, result
             ),
             "complexity": complexity_view.presentation(result),
-            "cognitive_complexity": complexity_view.cognitive_presentation(result, rows),
-            "complexity_distribution": complexity_distribution.presentation(result, rows),
+            "cognitive_complexity": complexity_view.cognitive_presentation(result, summary.cognitive),
+            "complexity_distribution": complexity_distribution.presentation(result, summary),
             "complexity_distribution_provenance": complexity_distribution.provenance(
                 view.manifest, result
             ),

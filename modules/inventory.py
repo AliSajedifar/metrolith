@@ -10,6 +10,7 @@ import re
 import subprocess
 import time
 import tokenize
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -26,11 +27,14 @@ from modules.config import (
 CONFIG_EXTENSIONS = {
     ".cfg", ".conf", ".ini", ".json", ".properties", ".toml", ".xml", ".yaml", ".yml"
 }
-CONFIG_NAMES = {
+JAVASCRIPT_DIALECT_CONFIG_NAMES = frozenset({
     ".babelrc", ".flowconfig", "babel.config.cjs", "babel.config.js",
-    "babel.config.mjs", "build.gradle", "build.gradle.kts", "cargo.toml",
+    "babel.config.mjs", "package.json",
+})
+CONFIG_NAMES = {
+    *JAVASCRIPT_DIALECT_CONFIG_NAMES, "build.gradle", "build.gradle.kts", "cargo.toml",
     "craco.config.cjs", "craco.config.js", "go.mod", "go.sum",
-    "gradle.properties", "makefile", "package.json", "pom.xml", "pyproject.toml",
+    "gradle.properties", "makefile", "pom.xml", "pyproject.toml",
     "requirements.txt", "setup.cfg", "setup.py", "tsconfig.json",
 }
 TEXT_CACHE_EXTENSIONS = set(SUPPORTED_EXTENSIONS) | CONFIG_EXTENSIONS | {
@@ -269,7 +273,7 @@ def _generated_comment_header(content: bytes, language: str | None) -> bool:
     if language not in {"Java", "JavaScript", "TypeScript", "Python", "Go"}:
         return False
     in_block = False
-    for index, raw_line in enumerate(content.splitlines()[:20]):
+    for index, raw_line in enumerate(content[:GENERATED_HEADER_PREFIX_BYTES].splitlines()[:20]):
         line = raw_line.lstrip()
         if index == 0 and line.startswith(b"\xef\xbb\xbf"):
             line = line[3:].lstrip()
@@ -277,24 +281,33 @@ def _generated_comment_header(content: bytes, language: str | None) -> bool:
             continue
         if index == 0 and line.startswith(b"#!"):
             continue
-        comment = b""
         if language == "Python":
             if not line.startswith(b"#"):
                 break
-            comment = line[1:]
-        elif in_block:
-            comment = line
-            if b"*/" in line:
-                in_block = False
-        elif line.startswith(b"//"):
-            comment = line[2:]
-        elif line.startswith(b"/*"):
-            comment = line[2:]
-            in_block = b"*/" not in line
-        else:
-            break
-        if GENERATED_MARKER.search(comment):
-            return True
+            if GENERATED_MARKER.search(line[1:]):
+                return True
+            continue
+        # A block may close before real source on the very same line.
+        # Keep inspecting adjacent comments but never inspect client code.
+        start = 0
+        while start < len(line):
+            if not in_block:
+                if line.startswith(b"//", start):
+                    if GENERATED_MARKER.search(line, start + 2):
+                        return True
+                    break
+                if not line.startswith(b"/*", start):
+                    return False
+                start += 2
+            end = line.find(b"*/", start)
+            if GENERATED_MARKER.search(line, start, end if end >= 0 else len(line)):
+                return True
+            in_block = end < 0
+            if in_block:
+                break
+            start = end + 2
+            while start < len(line) and line[start] in b" \t\v\f":
+                start += 1
     return False
 
 
@@ -578,12 +591,16 @@ class RepositoryInventory:
         progress: Callable[[dict[str, int]], None] | None = None,
         git_entries: dict[str, tuple[str, str]] | None = None,
         native_links: dict[str, str | None] | None = None,
+        directory_snapshot: bool = False,
+        committed_tree: bool = False,
     ):
         self.root = Path(root).resolve()
         self.config = config or AnalysisConfig.from_env()
         self.full_inventory = full_inventory
         self._progress = progress
         self._native_links = native_links or {}
+        self._committed_tree = committed_tree
+        self._ordered_git_paths: list[str] | None = None
         self.records: list[FileRecord] = []
         self._by_relative: dict[str, FileRecord] = {}
         self._by_name: dict[str, list[FileRecord]] = defaultdict(list)
@@ -622,7 +639,14 @@ class RepositoryInventory:
         self._git_entries: dict[str, tuple[str, str]] = {}
         if not self.root.is_dir():
             raise FileNotFoundError(f"Repository path does not exist: {self.root}")
-        if git_entries is None:
+        if directory_snapshot:
+            # The source was classified before capture. A Git probe here
+            # would inspect the temporary directory's ancestors instead.
+            if git_entries is not None:
+                raise ValueError("plain directory snapshots cannot supply a Git index")
+            self.git_mode_map_status = "unavailable"
+            self.git_mode_map_reason = "not_git_repository"
+        elif git_entries is None:
             self._git_entries = self._load_git_entries()
         else:
             self._git_entries = dict(git_entries)
@@ -735,27 +759,38 @@ class RepositoryInventory:
             return target, False, raw
         try:
             resolved = (path.parent / candidate).resolve(strict=False)
-            resolved.relative_to(self.root)
+            relative = resolved.relative_to(self.root).as_posix()
         except (OSError, ValueError):
             exists_inside = False
         else:
             exists_inside = resolved.exists()
+            if self._committed_tree and not exists_inside:
+                # The immutable Git tree still records targets in pruned
+                # directories. An index alone cannot establish worktree presence.
+                exists_inside = relative in self._git_entries
+                if not exists_inside:
+                    if self._ordered_git_paths is None:
+                        self._ordered_git_paths = sorted(self._git_entries)
+                    names = self._ordered_git_paths
+                    prefix = relative + "/"
+                    index = bisect_left(names, prefix)
+                    exists_inside = index < len(names) and names[index].startswith(prefix)
         return target, exists_inside, raw
 
     def _read_and_hash(self, path: Path) -> tuple[str | None, str, bytes | None, str | None]:
         digest = hashlib.sha256()
-        cached = bytearray()
+        cached = io.BytesIO()
         self.file_content_reads += 1
         try:
             with path.open("rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                     self.bytes_read += len(chunk)
                     digest.update(chunk)
-                    cached.extend(chunk)
+                    cached.write(chunk)
         except OSError as exc:
             return None, "failed", None, f"{type(exc).__name__}: {exc}"
         self.files_hashed += 1
-        return digest.hexdigest(), "complete", bytes(cached), None
+        return digest.hexdigest(), "complete", cached.getvalue(), None
 
     def _collect_javascript_dialect_configuration(
         self,
@@ -765,7 +800,7 @@ class RepositoryInventory:
     ) -> None:
         """Collect bounded, explicit repository evidence for typed JavaScript."""
         name = relative.name.lower()
-        if name not in CONFIG_NAMES:
+        if name not in JAVASCRIPT_DIALECT_CONFIG_NAMES:
             return
         if name == ".flowconfig":
             candidates = [
@@ -790,7 +825,7 @@ class RepositoryInventory:
             if name == "package.json":
                 try:
                     package = json.loads(content.decode("utf-8", errors="strict"))
-                except (UnicodeError, json.JSONDecodeError):
+                except (ValueError, RecursionError):
                     return
                 dependencies: dict[str, object] = {}
                 if isinstance(package, dict):
@@ -829,6 +864,8 @@ class RepositoryInventory:
                                 "signal": signal,
                             }
                         )
+        if not candidates:
+            return
         known = {
             (item["configuration_path"], item["evidence_type"], item["signal"])
             for item in self.javascript_dialect_evidence
@@ -849,6 +886,8 @@ class RepositoryInventory:
         relative: Path,
         language: str | None,
         size: int,
+        *,
+        source_bytes: bytes | None = None,
     ) -> tuple[
         str | None,
         str,
@@ -862,12 +901,10 @@ class RepositoryInventory:
         str | None,
     ]:
         """Read an includable source once, stopping after a bounded exclusion prefix."""
-        digest = hashlib.sha256()
-        cached = bytearray()
         self.file_content_reads += 1
         self.generated_prefix_reads += 1
         try:
-            with path.open("rb") as handle:
+            with (path.open("rb") if source_bytes is None else io.BytesIO(source_bytes)) as handle:
                 prefix = handle.read(GENERATED_HEADER_PREFIX_BYTES)
                 self.bytes_read += len(prefix)
                 generated = _generated_comment_header(prefix, language)
@@ -896,12 +933,19 @@ class RepositoryInventory:
                         template_evidence_category,
                         template_evidence_summary,
                     )
-                digest.update(prefix)
-                cached.extend(prefix)
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    self.bytes_read += len(chunk)
-                    digest.update(chunk)
-                    cached.extend(chunk)
+                if source_bytes is not None:
+                    content = source_bytes
+                    self.bytes_read += len(content) - len(prefix)
+                elif len(prefix) < GENERATED_HEADER_PREFIX_BYTES:
+                    # The bounded read already reached EOF for this ordinary file.
+                    content = prefix
+                else:
+                    cached = io.BytesIO()
+                    cached.write(prefix)
+                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                        self.bytes_read += len(chunk)
+                        cached.write(chunk)
+                    content = cached.getvalue()
         except OSError as exc:
             return (
                 None,
@@ -915,16 +959,14 @@ class RepositoryInventory:
                 None,
                 None,
             )
-        content = bytes(cached)
-        newline_count = max(content.count(b"\n"), 1)
         minified = bool(
             language in {"JavaScript", "TypeScript"}
             and size > 20_000
-            and size / newline_count > 500
+            and size / max(content.count(b"\n"), 1) > 500
         )
         self.files_hashed += 1
         return (
-            digest.hexdigest(), "complete", content, None, False, minified,
+            hashlib.sha256(content).hexdigest(), "complete", content, None, False, minified,
             None, None, None, None,
         )
 
@@ -978,10 +1020,17 @@ class RepositoryInventory:
         relative: Path,
         symlink: bool = False,
         git_mode: str | None = None,
+        *,
+        source_bytes: bytes | None = None,
     ) -> FileRecord | None:
         policy = self.config.exclusion_policy
         language, declaration = _language_and_declaration(relative)
         is_source = language is not None
+        if source_bytes is not None and (
+            self.full_inventory or not is_source or symlink or git_mode in {"120000", "160000"}
+            or len(source_bytes) > self.config.max_source_file_size_bytes
+        ):
+            raise ValueError("Expected a bounded ordinary Git source blob")
         is_test = _test_path(relative, policy)
         vendor, dependency, build, excluded_directory = _directory_flags(relative, policy, language)
         generated = _generated_name(relative, policy)
@@ -1054,7 +1103,7 @@ class RepositoryInventory:
             read_status = "symlink_skipped"
         else:
             try:
-                size = path.stat().st_size
+                size = path.stat().st_size if source_bytes is None else len(source_bytes)
             except OSError as exc:
                 read_status = "failed"
                 read_error = f"{type(exc).__name__}: {exc}"
@@ -1117,7 +1166,7 @@ class RepositoryInventory:
                         template_family,
                         template_evidence_category,
                         template_evidence_summary,
-                    ) = self._read_source_candidate(path, relative, language, size)
+                    ) = self._read_source_candidate(path, relative, language, size, source_bytes=source_bytes)
                     generated = generated or generated_from_prefix
                     minified = minified or minified_from_content
                 elif should_read:
@@ -1663,3 +1712,26 @@ class RepositoryInventory:
             "pruned_directories": list(self.pruned_directories),
             "files": [record.to_dict() for record in self.records],
         }
+
+
+class GitBlobInventory(RepositoryInventory):
+    """Reuse the inventory's classifiers and decoder on one immutable blob at a time."""
+
+    def __init__(self, repository: Path, config: AnalysisConfig):
+        super().__init__(repository, config, full_inventory=False, git_entries={})
+
+    def _build(self) -> None:
+        """The caller supplies files from Git. Never enumerate the working tree."""
+
+    def classify(self, relative: Path, data: bytes) -> FileRecord:
+        self.clear_caches()
+        self.javascript_dialect_evidence.clear()
+        record = self._build_record(self.root / relative, relative, source_bytes=data)
+        if record is None:
+            raise ValueError("Expected a supported source file")
+        return record
+
+    def dialect_signals(self, relative: Path, data: bytes) -> list[dict[str, str]]:
+        self.javascript_dialect_evidence.clear()
+        self._collect_javascript_dialect_configuration(self.root / relative, relative, data)
+        return list(self.javascript_dialect_evidence)

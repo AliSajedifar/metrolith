@@ -30,11 +30,15 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from enum import Enum
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Iterable, Sequence
+
+from archlens_json import ARTIFACT_JSON_LIMITS, StrictJsonError, loads_text
 
 from .compatibility import parse_version
 from .errors import StructuralErrorCode, raise_structural
@@ -44,7 +48,7 @@ from .legacy_cells import (
     is_legacy_list_column,
     legacy_recovery_applies,
 )
-from .strict_json import decode_text, read_bytes
+from .streams import iter_text_lines
 
 # Some ArchLens rows carry very large embedded JSON payloads.
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
@@ -194,11 +198,18 @@ def _convert(
     declared_version: str | None = None,
     recoveries: list[LegacyCellRecovery] | None = None,
 ) -> Any:
+    # Most ledger cells are simple strings or empty nullable values.
+    # Keep successful conversions independent of diagnostic formatting.
+    if raw is not None and column.cell_type is CellType.STRING and (
+        raw or column.allow_empty_string
+    ):
+        return raw
+    if column.nullable and (raw is None or raw == ""):
+        return None
+
     location = f"row {row_number}, column {column.name!r}"
 
     if raw is None:
-        if column.nullable:
-            return None
         raise_structural(
             StructuralErrorCode.CSV_RAGGED_ROW, artifact,
             f"row is missing a value for non-nullable column {column.name!r}",
@@ -206,18 +217,11 @@ def _convert(
         )
 
     if raw == "":
-        if column.cell_type is CellType.STRING and column.allow_empty_string:
-            return ""
-        if column.nullable:
-            return None
         raise_structural(
             StructuralErrorCode.CSV_CELL_TYPE_INVALID, artifact,
             f"empty cell in non-nullable column {column.name!r}",
             location=location, column=column.name, row=row_number,
         )
-
-    if column.cell_type is CellType.STRING:
-        return raw
 
     if column.cell_type is CellType.ENUM:
         if raw not in column.enum:
@@ -249,33 +253,38 @@ def _convert(
                 f"value {raw!r} is not a decimal integer",
                 location=location, column=column.name, row=row_number, value=raw,
             )
-        return int(raw)
-
-    if column.cell_type is CellType.NUMBER:
-        lowered = raw.strip().lower()
-        if lowered in {"nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}:
-            raise_structural(
-                StructuralErrorCode.CSV_CELL_TYPE_INVALID, artifact,
-                f"non-finite numeric value {raw!r} is not permitted",
-                location=location, column=column.name, row=row_number, value=raw,
-            )
         try:
-            return float(raw)
+            return int(raw)
         except ValueError:
             raise_structural(
                 StructuralErrorCode.CSV_CELL_TYPE_INVALID, artifact,
-                f"value {raw!r} is not a finite number",
-                location=location, column=column.name, row=row_number, value=raw,
+                "decimal integer exceeds the interpreter digit limit",
+                location=location, column=column.name, row=row_number,
             )
+
+    if column.cell_type is CellType.NUMBER:
+        try:
+            number = float(raw)
+        except ValueError:
+            number = math.nan
+        if math.isfinite(number):
+            return number
+        raise_structural(
+            StructuralErrorCode.CSV_CELL_TYPE_INVALID, artifact,
+            f"value {raw!r} is not a finite number",
+            location=location, column=column.name, row=row_number, value=raw,
+        )
 
     if column.cell_type is CellType.JSON:
         # The canonical path is always attempted first, for every artifact
         # version. On success no recovery is considered and no diagnostic is
         # emitted, so Artifact >= 1.4 parsing is bit-for-bit unchanged.
         try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            if _legacy_recovery_reachable(column, artifact, declared_version):
+            parsed = loads_text(raw, source=artifact, limits=ARTIFACT_JSON_LIMITS, expect=None)
+        except StrictJsonError as exc:
+            if exc.code == "json_malformed" and _legacy_recovery_reachable(
+                column, artifact, declared_version
+            ):
                 recovery = decode_legacy_list_cell(
                     raw,
                     artifact=artifact,
@@ -288,8 +297,9 @@ def _convert(
                 return recovery.decoded
             raise_structural(
                 StructuralErrorCode.CSV_JSON_CELL_MALFORMED, artifact,
-                f"JSON-valued cell is malformed: {exc.msg}",
+                f"JSON-valued cell is malformed: {exc.message}",
                 location=location, column=column.name, row=row_number,
+                strict_json_code=exc.code,
             )
         # A top-level JSON null is "present and null", not "unavailable".
         return JSON_NULL if parsed is None else parsed
@@ -369,13 +379,13 @@ def read_rows(
     contract: TableContract,
     *,
     max_rows: int | None = None,
+    max_bytes: int = ARTIFACT_JSON_LIMITS.max_bytes,
     declared_version: str | None = None,
     recoveries: list[LegacyCellRecovery] | None = None,
 ) -> list[dict[str, Any]]:
     """Read and type one CSV artifact in full.
 
-    Quoted newlines survive because parsing runs through ``csv.reader`` over a
-    ``StringIO`` opened with ``newline=""``.
+    Quoted newlines survive because ``csv.reader`` sees the original line endings.
 
     ``declared_version`` is the run's ``artifact_schema_version``. It is the
     third gate on finding F-1 recovery; omitting it makes recovery unreachable,
@@ -384,7 +394,7 @@ def read_rows(
     return list(
         iter_rows(
             path, artifact, contract,
-            max_rows=max_rows,
+            max_rows=max_rows, max_bytes=max_bytes,
             declared_version=declared_version,
             recoveries=recoveries,
         )
@@ -397,6 +407,8 @@ def iter_rows(
     contract: TableContract,
     *,
     max_rows: int | None = None,
+    max_bytes: int = ARTIFACT_JSON_LIMITS.max_bytes,
+    expected_sha256: str | None = None,
     declared_version: str | None = None,
     recoveries: list[LegacyCellRecovery] | None = None,
 ):
@@ -406,14 +418,26 @@ def iter_rows(
             StructuralErrorCode.UNSUPPORTED_ENCODING, artifact,
             f"contract {contract.name!r} declares unsupported encoding {contract.encoding!r}",
         )
-    text = decode_text(read_bytes(path, artifact), artifact)
-    stream = io.StringIO(text, newline="")
-    reader = csv.reader(stream)
+    with closing(iter_text_lines(path, artifact, max_bytes, expected_sha256=expected_sha256)) as lines:
+        reader = csv.reader(lines, strict=True)
+        try:
+            yield from _typed_rows(
+                reader, artifact, contract, max_rows, declared_version, recoveries
+            )
+        except csv.Error as exc:
+            raise_structural(
+                StructuralErrorCode.CSV_RAGGED_ROW, artifact,
+                f"malformed CSV record: {exc}", location=f"line {reader.line_num}",
+            )
+
+
+def _typed_rows(reader, artifact, contract, max_rows, declared_version, recoveries):
     try:
         header = next(reader)
     except StopIteration:
         header = None
     names = validate_header(header, contract, artifact)
+    columns = tuple(contract.column(name) for name in names)
 
     for row_number, raw_row in enumerate(reader, start=2):
         if max_rows is not None and row_number - 1 > max_rows:
@@ -438,9 +462,7 @@ def iter_rows(
                 location=f"row {row_number}", row=row_number,
             )
         record: dict[str, Any] = {}
-        for index, name in enumerate(names):
-            column = contract.column(name)
-            raw = raw_row[index] if index < len(raw_row) else None
+        for name, column, raw in zip(names, columns, raw_row, strict=True):
             if column is None:
                 record[name] = raw
                 continue

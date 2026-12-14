@@ -463,6 +463,25 @@ class CoreMetricContractTests(unittest.TestCase):
         self.assertEqual(metric["classes_structs"], 0)
         self.assertTrue(inventory.get("bad.go").malformed_nodes)
 
+    def test_tree_walk_keeps_order_and_error_counts_beyond_python_recursion_depth(self):
+        import sys
+
+        from modules.source_frontend import malformed_counts
+        from modules.syntax_predicates import _iter_all_nodes, _iter_nodes
+
+        parser = ParserRegistry().get("JavaScript", ".js")
+        depth = sys.getrecursionlimit() + 10
+        code = b"const value = " + b"(" * depth + b"x" + b")" * depth + b";"
+        root = parser.parse(code).root_node
+        self.assertEqual(malformed_counts(root), (0, 0))
+        self.assertEqual([n.type for n in _iter_nodes(root) if n.type == "identifier"],
+                         ["identifier", "identifier"])
+        leaves = [node.text for node in _iter_all_nodes(root) if not node.child_count]
+        self.assertEqual(b"".join(leaves), code.replace(b" ", b""))
+        broken = parser.parse(code[:-2] + b";").root_node
+        self.assertTrue(broken.has_error)
+        self.assertGreater(sum(malformed_counts(broken)), 0)
+
     def test_expected_language_absence_uses_deterministic_observed_primary(self):
         repo = self._repo()
         (repo / "a.py").write_text("value = 1\ndef f(): pass\n", encoding="utf-8")

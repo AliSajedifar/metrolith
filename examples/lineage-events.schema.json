@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Metrolith reviewed Lineage events 1.0.0",
+  "description": "One edge per entry. Use only full first-parent commit IDs. Metrolith checks Git adjacency, exact spans, unique IDs, metric coverage and function correspondence at runtime.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "format_version", "events"],
+  "properties": {
+    "format": {"const": "metrolith-lineage-events"},
+    "format_version": {"const": "1.0.0"},
+    "tool": {"$ref": "#/$defs/label"},
+    "tool_version": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/label"}]},
+    "events": {
+      "type": "array", "minItems": 1, "maxItems": 10000, "uniqueItems": true,
+      "items": {"$ref": "#/$defs/event"}
+    }
+  },
+  "$defs": {
+    "label": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^\\S(?:.*\\S)?$"},
+    "commit": {"type": "string", "pattern": "^(?!0+$)(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+    "line": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "qualified_name", "start_line", "end_line"],
+      "properties": {
+        "path": {
+          "type": "string", "minLength": 1, "maxLength": 4096,
+          "description": "Git path from the repository root with forward slashes.",
+          "pattern": "^(?![a-zA-Z]:)(?!.*(?:^|/)\\.{1,2}(?:/|$))[^/\\\\\\u0000]+(?:/[^/\\\\\\u0000]+)*$"
+        },
+        "qualified_name": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "start_line": {"$ref": "#/$defs/line", "description": "First decorator or declaration, one-based."},
+        "end_line": {"$ref": "#/$defs/line", "description": "Inclusive end of the definition."}
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "action", "parent", "child", "caller_before", "caller_after", "helper"],
+      "properties": {
+        "id": {"$ref": "#/$defs/label"},
+        "action": {"enum": ["extract", "inline"]},
+        "review": {"enum": ["accepted", "rejected", "uncertain"], "default": "accepted"},
+        "parent": {"$ref": "#/$defs/commit"},
+        "child": {"$ref": "#/$defs/commit"},
+        "caller_before": {"$ref": "#/$defs/location"},
+        "caller_after": {"$ref": "#/$defs/location"},
+        "helper": {
+          "$ref": "#/$defs/location",
+          "description": "Child declaration for extraction. Parent declaration for inlining."
+        }
+      }
+    }
+  }
+}
