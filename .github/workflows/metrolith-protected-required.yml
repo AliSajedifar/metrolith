@@ -109,7 +109,7 @@ permissions:
 jobs:
   protected_gate:
     name: Metrolith protected required gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       exit-code: ${{ steps.check.outputs.exit-code }}
       verdict: ${{ steps.check.outputs.verdict }}

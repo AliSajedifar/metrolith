@@ -163,10 +163,17 @@ class ProtectedConfigurationRefusalTests(unittest.TestCase):
             custody.mkdir()
             (candidate / "policy.json").write_text("candidate", encoding="utf-8")
             (custody / "policy.json").write_text("owner", encoding="utf-8")
-            selected = protected._inside(custody, "policy.json", "policy")
+            # Windows runners can expose TEMP through an 8.3 alias. Use the
+            # same root resolution as validate_configuration before selection.
+            with patch.dict(os.environ, {"METROLITH_CUSTODY_ROOT": str(custody)}):
+                custody_root = protected._root("METROLITH_CUSTODY_ROOT")
+            selected = protected._inside(custody_root, "policy.json", "policy")
+            self.assertTrue(selected.samefile(custody / "policy.json"))
             self.assertEqual(selected.read_text(encoding="utf-8"), "owner")
-            (candidate / "policy.json").write_text("mutated", encoding="utf-8")
-            self.assertEqual(selected.read_text(encoding="utf-8"), "owner")
+            with self.assertRaisesRegex(
+                protected.ProtectedWorkflowError, "protected_relative_path_required:policy"
+            ):
+                protected._inside(custody_root, "../candidate/policy.json", "policy")
 
 
 class TrustedReceiptProducerTests(unittest.TestCase):

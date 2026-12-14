@@ -241,9 +241,14 @@ Normal branch pushes and pull requests run it; manual dispatch supports a bounde
 check after a `[skip ci]` documentation commit. Its main-branch badge follows
 current workflow state, not a permanently pinned successful commit.
 
-Use `ci.yml` for full Windows and Ubuntu verification. Record skipped jobs
-as **NOT RUN**. Measure performance and review protected policy admission
-separately. For documentation changes, use Build & smoke. The manual
+The [CI workflow](../.github/workflows/ci.yml) runs the full verifier on
+Windows and Ubuntu 24.04. Use `ubuntu-24.04` for Linux jobs that install
+CPython 3.13.9, including the protected workflow and the local Action example.
+The Ubuntu 26.04 runner could not resolve that exact build. Check interpreter
+availability on both platforms before changing the runner matrix.
+
+Record skipped jobs as **NOT RUN**. Measure performance and review protected
+policy admission separately. For documentation changes, use Build & smoke. The manual
 [publisher](PYPI_PUBLISHING.md) requires the exact reviewed runtime and
 producer identities for the intended version.
 
