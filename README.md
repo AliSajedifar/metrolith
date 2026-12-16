@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/AliSajedifar/metrolith/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AliSajedifar/metrolith/actions/workflows/ci.yml?query=branch%3Amain)
 [![Build & smoke](https://github.com/AliSajedifar/metrolith/actions/workflows/package-smoke.yml/badge.svg?branch=main)](https://github.com/AliSajedifar/metrolith/actions/workflows/package-smoke.yml?query=branch%3Amain)
-[![PyPI](https://img.shields.io/pypi/v/metrolith)](https://pypi.org/project/metrolith/)
+[![PyPI](https://img.shields.io/pypi/v/metrolith.svg?label=pypi)](https://pypi.org/project/metrolith/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://github.com/AliSajedifar/metrolith/blob/main/LICENSE)
 
 **Local static analysis for Python, Java, JavaScript, TypeScript, and Go.**
