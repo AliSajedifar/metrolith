@@ -1,6 +1,6 @@
 # Changelog
 
-## 4.1.0 - unreleased
+## 4.1.0 - 2026-12-16
 
 ### Research workflows
 

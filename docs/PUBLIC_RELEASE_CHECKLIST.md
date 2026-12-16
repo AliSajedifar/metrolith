@@ -1,6 +1,6 @@
 # Releasing Metrolith
 
-## Published baseline
+## Published baseline for the 4.1.0 workflow
 
 [Metrolith 4.0.1](https://pypi.org/project/metrolith/4.0.1/) was published on
 **2026-09-15 UTC** from `bb04e053ad35d6940779eaf1fd37a23b436c4ed5` in
@@ -14,8 +14,8 @@ Current documentation corrections do not replace published bytes.
 
 ## Checklist for 4.1.0
 
-This is a candidate until the owner authorizes a release. The manual
-publisher checks the 4.0.1 hashes and requires 4.1.0 to be absent on PyPI.
+The manual publisher checks the 4.0.1 hashes and requires 4.1.0 to be
+absent on PyPI. It cannot replace an existing release.
 A later release needs its own version, payload and ProducerIdentity review.
 Build & smoke covers the installed examples. Use both release verification
 jobs for full qualification.

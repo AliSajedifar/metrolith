@@ -1,10 +1,11 @@
 # PyPI publication record and future releases
 
-## Preparing 4.1.0
+## Metrolith 4.1.0
 
-Metrolith 4.1.0 is a release candidate in this source tree. The section below
-records the previous public version. A successful local build or preparation
-job does not publish a file, approve an upload or create a tag.
+The [4.1.0 changelog](../CHANGELOG.md#410---2026-12-16) describes this release.
+The [manual workflow](#manual-workflow-for-410) prepares both archives from
+one commit. Check the [project on PyPI](https://pypi.org/project/metrolith/)
+for the published files. The records below identify the earlier releases.
 
 ## Completed 4.0.1 publication
 

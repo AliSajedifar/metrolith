@@ -1,10 +1,10 @@
 # Using Metrolith locally
 
-[Install](../README.md#run-the-410-examples) · [Choose the source](#select-the-source-state) · [Investigate a change](#optional-investigations) · [Run a study](RESEARCH_WORKFLOW.md) · [Command reference](#commands)
+[Install](../README.md#quickstart) · [Choose the source](#select-the-source-state) · [Investigate a change](#optional-investigations) · [Run a study](RESEARCH_WORKFLOW.md) · [Command reference](#commands)
 
 ## First successful analysis
 
-This guide covers [Metrolith 4.1.0](../README.md#run-the-410-examples).
+This guide covers [Metrolith 4.1.0](../README.md#quickstart).
 Use CPython 3.13 (`>=3.13,<3.14`, tested on 3.13.9). In the same shell you
 used for installation, start with the packaged Python and JavaScript sample.
 
@@ -44,7 +44,7 @@ commits, continue with the [research walkthrough](RESEARCH_WORKFLOW.md).
 
 ## Advanced installation
 
-Choose a fresh environment as in the [installation steps](../README.md#run-the-410-examples).
+Choose a fresh environment as in the [installation steps](../README.md#quickstart).
 Installation may download dependencies. The installed local tutorial runs offline.
 
 | What you have | What to run |
@@ -59,9 +59,8 @@ Installation may download dependencies. The installed local tutorial runs offlin
 - **Command missing or wrong version.** Run `python --version` and
   `python -m pip show metrolith`. Compare the installation location with
   `(Get-Command metrolith).Source` in PowerShell or `command -v metrolith` in
-  a POSIX shell. In a new shell, repeat the PATH or activation line from
-  the directory containing `.venv`. Use the
-  4.1.0 source if `--version` prints 4.0.x and you need a research command.
+  a POSIX shell. In a new shell, activate your virtual environment again.
+  If `--version` prints 4.0.x, upgrade with `python -m pip install --upgrade metrolith` or follow the [source installation steps](../README.md#quickstart).
 - **No Git.** In 4.1.0 a plain directory and the bundled local project work
   without Git. Install Git on PATH for worktrees, committed revisions,
   history, the research generators and remote acquisition. Check `git --version`.
@@ -364,7 +363,7 @@ revision produces a canonical Run. Choose a workspace outside the repository.
 
 ## Compare review decisions across metrics
 
-Use [Metrolith 4.1.0](../README.md#run-the-410-examples).
+Use [Metrolith 4.1.0](../README.md#quickstart).
 Rank the same functions by several metrics, or reopen the Git evidence from
 the previous section to compare both scores and changes.
 

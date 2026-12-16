@@ -1,6 +1,6 @@
 # Metrolith documentation
 
-New to Metrolith? [Install 4.1.0 and run the local example](../README.md#run-the-410-examples).
+New to Metrolith? [Install 4.1.0](../README.md#quickstart) and [run the local example](USAGE.md#first-successful-analysis).
 If you already have results, start with the question you need to answer.
 
 ## Choose a path
